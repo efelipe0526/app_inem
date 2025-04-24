@@ -1,0 +1,2 @@
+D:/APLICACION MOVIL INEM/inem_application_1/android/app/.cxx/RelWithDebInfo/5q476di8/x86_64/CMakeFiles/edit_cache.dir
+D:/APLICACION MOVIL INEM/inem_application_1/android/app/.cxx/RelWithDebInfo/5q476di8/x86_64/CMakeFiles/rebuild_cache.dir
