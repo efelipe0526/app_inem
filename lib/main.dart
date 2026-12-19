@@ -24,7 +24,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'INEM Soledad',
+      title: 'Colegio INEM Soledad',
       theme: ThemeData(
         primarySwatch: Colors.green,
         scaffoldBackgroundColor: Colors.white,
@@ -1232,10 +1232,52 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  String _normalizeVideoUrl(String rawUrl) {
+  Future<String> _resolveFacebookShareUrl(String rawUrl) async {
+    final normalized = _normalizeExternalUrl(rawUrl);
+    final isShareLink = normalized.contains('facebook.com/share/') ||
+        normalized.contains('fb.watch/');
+    if (!isShareLink) return normalized;
+
+    try {
+      final client = http.Client();
+      try {
+        final req = http.Request('GET', Uri.parse(normalized))
+          ..followRedirects = false
+          ..headers['User-Agent'] =
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+        final streamed = await client.send(req).timeout(const Duration(seconds: 8));
+        final location = streamed.headers['location'];
+        if (location != null && location.contains('facebook.com/')) {
+          final cleanHost = location.replaceFirst(
+            RegExp(r'^https?:\/\/(m|mobile|web)\.facebook\.com',
+                caseSensitive: false),
+            'https://www.facebook.com',
+          );
+          final videoMatch = RegExp(
+                  r'^(https:\/\/www\.facebook\.com\/(?:[^\/]+\/videos\/\d+\/?|reel\/\d+\/?))',
+                  caseSensitive: false)
+              .firstMatch(cleanHost);
+          if (videoMatch != null) return videoMatch.group(1)!;
+          final watchMatch = RegExp(
+                  r'^(https:\/\/www\.facebook\.com\/watch\/\?v=\d+)',
+                  caseSensitive: false)
+              .firstMatch(cleanHost);
+          if (watchMatch != null) return watchMatch.group(1)!;
+          return cleanHost.split('?').first;
+        }
+      } finally {
+        client.close();
+      }
+    } catch (_) {
+      // Si falla en móvil, api.php también lo resolverá en el servidor
+    }
+    return normalized;
+  }
+
+  Future<String> _normalizeVideoUrl(String rawUrl) async {
     final trimmed = rawUrl.trim();
     if (trimmed.contains('facebook.com') || trimmed.contains('fb.watch')) {
-      return _normalizeExternalUrl(trimmed);
+      return await _resolveFacebookShareUrl(trimmed);
     }
     return _normalizeYouTubeUrl(trimmed);
   }
@@ -1263,7 +1305,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 8),
             const Text(
-              "Pega cualquier enlace de YouTube (video o Shorts) o video/Reel público de Facebook.",
+              "Pega cualquier enlace de YouTube (video o Shorts) o video/Reel público de Facebook (incluso enlaces de Compartir).",
               style: TextStyle(fontSize: 12, color: Colors.grey),
               textAlign: TextAlign.center,
             ),
@@ -1277,12 +1319,12 @@ class _HomeScreenState extends State<HomeScreen> {
             style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFF008000),
                 foregroundColor: Colors.white),
-            onPressed: () {
+            onPressed: () async {
               final raw = controller.text.trim();
               if (raw.isEmpty) return;
-              final normalized = _normalizeVideoUrl(raw);
-              _addContent(section, "video", normalized);
               Navigator.pop(context);
+              final normalized = await _normalizeVideoUrl(raw);
+              await _addContent(section, "video", normalized);
             },
             child: const Text("Agregar"),
           ),
