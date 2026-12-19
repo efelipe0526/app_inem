@@ -1232,6 +1232,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  String _normalizeVideoUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.contains('facebook.com') || trimmed.contains('fb.watch')) {
+      return _normalizeExternalUrl(trimmed);
+    }
+    return _normalizeYouTubeUrl(trimmed);
+  }
+
   void _addVideo({String section = 'videos'}) {
     final bool isHero = section == 'hero';
     final controller = TextEditingController();
@@ -1239,8 +1247,8 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(isHero
-            ? "Agregar Link de YouTube a Portada"
-            : "Agregar Video YouTube"),
+            ? "Agregar Video de YouTube o Facebook"
+            : "Agregar Video (YouTube / Facebook)"),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1248,14 +1256,14 @@ class _HomeScreenState extends State<HomeScreen> {
               controller: controller,
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
-                labelText: "URL de YouTube",
-                hintText: "Ej: https://youtu.be/abc123",
+                labelText: "URL de YouTube o Facebook",
+                hintText: "Ej: https://www.facebook.com/reel/...",
                 border: OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 8),
             const Text(
-              "Pega cualquier enlace de YouTube (video, youtu.be o Shorts). Se convertirá automáticamente.",
+              "Pega cualquier enlace de YouTube (video o Shorts) o video/Reel público de Facebook.",
               style: TextStyle(fontSize: 12, color: Colors.grey),
               textAlign: TextAlign.center,
             ),
@@ -1272,7 +1280,7 @@ class _HomeScreenState extends State<HomeScreen> {
             onPressed: () {
               final raw = controller.text.trim();
               if (raw.isEmpty) return;
-              final normalized = _normalizeYouTubeUrl(raw);
+              final normalized = _normalizeVideoUrl(raw);
               _addContent(section, "video", normalized);
               Navigator.pop(context);
             },
@@ -1621,7 +1629,7 @@ class _HomeScreenState extends State<HomeScreen> {
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
         const SizedBox(height: 6),
         const Text(
-          "Cambia la portada principal de la web por un link de YouTube, un video (cualquier formato) o imágenes.",
+          "Cambia la portada principal de la web por un link de YouTube o Facebook (video/Reel público), un video local o imágenes.",
           style: TextStyle(color: Colors.grey, fontSize: 13),
         ),
         const SizedBox(height: 12),
@@ -1638,7 +1646,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 foregroundColor: Colors.white,
               ),
               icon: const Icon(Icons.play_circle_fill, size: 18),
-              label: const Text("Link YouTube"),
+              label: const Text("YouTube / Facebook"),
             ),
             ElevatedButton.icon(
               onPressed: _isUploadingHero
@@ -1690,6 +1698,8 @@ class _HomeScreenState extends State<HomeScreen> {
               final isVideo = item["content_type"] == "video";
               final isYouTube = value.contains("youtube.com") ||
                   value.contains("youtu.be");
+              final isFacebook = value.contains("facebook.com") ||
+                  value.contains("fb.watch");
 
               return Card(
                 elevation: 4,
@@ -1704,21 +1714,27 @@ class _HomeScreenState extends State<HomeScreen> {
                       Row(
                         children: [
                           Icon(
-                            isYouTube
-                                ? Icons.ondemand_video
-                                : isVideo
-                                    ? Icons.videocam
-                                    : Icons.image,
-                            color: const Color(0xFF008000),
+                            isFacebook
+                                ? Icons.facebook
+                                : isYouTube
+                                    ? Icons.ondemand_video
+                                    : isVideo
+                                        ? Icons.videocam
+                                        : Icons.image,
+                            color: isFacebook
+                                ? const Color(0xFF1877F2)
+                                : const Color(0xFF008000),
                           ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              isYouTube
-                                  ? "Portada YouTube (ID: ${item["id"]})"
-                                  : isVideo
-                                      ? "Video de Portada (ID: ${item["id"]})"
-                                      : "Imagen de Portada (ID: ${item["id"]})",
+                              isFacebook
+                                  ? "Portada Facebook (ID: ${item["id"]})"
+                                  : isYouTube
+                                      ? "Portada YouTube (ID: ${item["id"]})"
+                                      : isVideo
+                                          ? "Video de Portada (ID: ${item["id"]})"
+                                          : "Imagen de Portada (ID: ${item["id"]})",
                               style: const TextStyle(
                                   fontSize: 16, fontWeight: FontWeight.bold),
                             ),
@@ -1742,26 +1758,40 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           ),
                         )
-                      else if (isYouTube)
+                      else if (isYouTube || isFacebook)
                         GestureDetector(
                           onTap: () => _launchYouTubeUrl(value),
                           child: Container(
                             width: double.infinity,
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
-                              color: Colors.red[50],
+                              color: isFacebook
+                                  ? Colors.blue[50]
+                                  : Colors.red[50],
                               borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.red[200]!),
+                              border: Border.all(
+                                  color: isFacebook
+                                      ? Colors.blue[200]!
+                                      : Colors.red[200]!),
                             ),
                             child: Row(
                               children: [
-                                const Icon(Icons.play_arrow, color: Colors.red),
+                                Icon(
+                                  isFacebook
+                                      ? Icons.facebook
+                                      : Icons.play_arrow,
+                                  color: isFacebook
+                                      ? const Color(0xFF1877F2)
+                                      : Colors.red,
+                                ),
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
                                     value,
-                                    style: const TextStyle(
-                                      color: Colors.red,
+                                    style: TextStyle(
+                                      color: isFacebook
+                                          ? const Color(0xFF1877F2)
+                                          : Colors.red,
                                       decoration: TextDecoration.underline,
                                     ),
                                     overflow: TextOverflow.ellipsis,
@@ -1798,7 +1828,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
-                          if (isYouTube)
+                          if (isYouTube || isFacebook)
                             IconButton(
                               onPressed: () => _showEditContentDialog(
                                   int.parse(item["id"].toString()),
