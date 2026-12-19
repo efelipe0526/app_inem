@@ -78,3 +78,29 @@ dependencies {
     androidTestImplementation 'androidx.test:runner:1.5.2'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
 }
+
+afterEvaluate {
+    tasks.matching { it.name == 'assembleRelease' }.configureEach {
+        doLast {
+            def flutterApkDir = new File(rootProject.buildDir, "app/outputs/flutter-apk")
+            def releaseApkDir = new File(rootProject.buildDir, "app/outputs/apk/release")
+            def sourceApk = new File(releaseApkDir, "app-release.apk")
+            if (!sourceApk.exists()) {
+                sourceApk = new File(flutterApkDir, "app-release.apk")
+            }
+            if (sourceApk.exists()) {
+                flutterApkDir.mkdirs()
+                copy {
+                    from sourceApk
+                    into flutterApkDir
+                    rename { "Colegio Inem soledad.apk" }
+                }
+                copy {
+                    from sourceApk
+                    into releaseApkDir
+                    rename { "Colegio Inem soledad.apk" }
+                }
+            }
+        }
+    }
+}

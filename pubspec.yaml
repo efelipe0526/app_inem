@@ -1,5 +1,5 @@
 name: inem_application
-description: A new Flutter project.
+description: Aplicación móvil para INEM Soledad
 
 publish_to: "none"
 
@@ -12,21 +12,20 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.2
+  http_parser: ^4.0.2
   image_picker: ^1.1.2
-  youtube_player_flutter: ^9.0.3
+  url_launcher: ^6.3.0
+  mime: ^1.0.5
+  shared_preferences: ^2.2.2
+  connectivity_plus: ^5.0.1 # AGREGADO: Para verificar conexión
+  video_compress: ^3.1.0   # AGREGADO: Compresión de video para archivos largos
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  flutter_lints: ^3.0.0
 
 flutter:
   uses-material-design: true
-
-dependency_overrides:
-  fake_async: ^1.3.3
-  leak_tracker: ^11.0.1
-  leak_tracker_flutter_testing: ^3.0.10
-  leak_tracker_testing: ^3.0.2
-  material_color_utilities: ^0.12.0
-  vector_math: ^2.1.5
-  vm_service: ^15.0.0
+  assets:
+    - assets/logo_inem.png

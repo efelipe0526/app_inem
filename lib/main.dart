@@ -1,17 +1,248 @@
-import 'dart:convert';
 import 'dart:async';
-import 'dart:io' show Platform, File;
+import 'dart:convert';
+import 'dart:io' show File, Platform;
 
-import 'package:flutter/material.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mime/mime.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_compress/video_compress.dart';
+
+// ============================================================================
+// PALETA INSTITUCIONAL INEM PRO MAX
+// ============================================================================
+const Color kInemGreen = Color(0xFF007A33);
+const Color kInemGreenDark = Color(0xFF005523);
+const Color kInemGold = Color(0xFFFFC107);
+const Color kSurfaceBg = Color(0xFFF3F6F4);
+const Color kTextDark = Color(0xFF1A2421);
+const Color kTextMuted = Color(0xFF5F6F68);
+
+// ============================================================================
+// CLIENTE RESILIENTE CON RESPALDO AUTOMÁTICO (Directo Tecnoweb + Proxy Render)
+// ============================================================================
+class InemApiClient {
+  static int _preferredHostIndex = 0; // 0 = directo, 1 = proxy Render
+
+  static const List<String> _loginUrls = [
+    'https://www.inemsoledad.com.co/api/login.php',
+    'https://inem-proxy-api.onrender.com/api/login.php',
+  ];
+
+  static const List<String> _contentUrls = [
+    'https://www.inemsoledad.com.co/api/api.php',
+    'https://inem-proxy-api.onrender.com/api/api/api.php',
+  ];
+
+  static const List<String> _credentialsUrls = [
+    'https://www.inemsoledad.com.co/api/change_credentials.php',
+    'https://inem-proxy-api.onrender.com/api/change_credentials.php',
+  ];
+
+  static List<int> _orderedIndices() =>
+      _preferredHostIndex == 0 ? [0, 1] : [1, 0];
+
+  static Future<http.Response> _runWithFallback(
+    List<String> urls,
+    Future<http.Response> Function(Uri uri) action,
+  ) async {
+    Object? lastError;
+    for (final idx in _orderedIndices()) {
+      final uri = Uri.parse(urls[idx]);
+      try {
+        final response = await action(uri);
+        // Si el servidor responde (aunque sea 401/400), el host está activo
+        if (response.statusCode < 500) {
+          _preferredHostIndex = idx;
+          return response;
+        }
+        lastError = Exception('Error del servidor (${response.statusCode})');
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError ?? Exception('No se pudo conectar con el servidor');
+  }
+
+  static Future<http.Response> login(
+    String username,
+    String password, {
+    required Duration timeout,
+  }) {
+    return _runWithFallback(
+      _loginUrls,
+      (uri) => http
+          .post(
+            uri,
+            headers: const {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            },
+            body: jsonEncode({'username': username, 'password': password}),
+          )
+          .timeout(timeout),
+    );
+  }
+
+  static Future<http.Response> getContent(String token) {
+    return _runWithFallback(
+      _contentUrls,
+      (uri) => http.get(
+        uri,
+        headers: {'Authorization': token, 'Accept': 'application/json'},
+      ).timeout(const Duration(seconds: 15)),
+    );
+  }
+
+  static Future<http.Response> addContent(
+    String token,
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 25),
+  }) {
+    return _runWithFallback(
+      _contentUrls,
+      (uri) => http
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': token,
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(timeout),
+    );
+  }
+
+  static Future<http.Response> editContent(
+    String token,
+    int id,
+    String value,
+  ) {
+    return _runWithFallback(
+      _contentUrls,
+      (uri) => http
+          .put(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': token,
+            },
+            body: jsonEncode({'id': id, 'content_value': value}),
+          )
+          .timeout(const Duration(seconds: 20)),
+    );
+  }
+
+  static Future<http.Response> deleteContent(String token, int id) {
+    return _runWithFallback(
+      _contentUrls,
+      (uri) => http
+          .delete(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': token,
+            },
+            body: jsonEncode({'id': id}),
+          )
+          .timeout(const Duration(seconds: 20)),
+    );
+  }
+
+  static Future<http.Response> changeCredentials(
+    String token,
+    Map<String, dynamic> payload,
+  ) {
+    return _runWithFallback(
+      _credentialsUrls,
+      (uri) => http
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': token,
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 20)),
+    );
+  }
+
+  static Future<void> uploadMultipart({
+    required String token,
+    required File file,
+    required String section,
+    required String contentType,
+    required String fileName,
+    String? targetFolder,
+  }) async {
+    final bytes = await file.readAsBytes();
+    final mimeType = lookupMimeType(file.path) ??
+        (contentType == 'image' ? 'image/jpeg' : 'video/mp4');
+
+    Object? lastError;
+    for (final idx in _orderedIndices()) {
+      try {
+        final request =
+            http.MultipartRequest('POST', Uri.parse(_contentUrls[idx]));
+        request.fields['section'] = section;
+        request.fields['content_type'] = contentType;
+        if (targetFolder != null) {
+          request.fields['target_folder'] = targetFolder;
+        }
+        request.files.add(http.MultipartFile.fromBytes(
+          'file',
+          bytes,
+          filename: fileName,
+          contentType: MediaType.parse(mimeType),
+        ));
+        request.headers['Authorization'] = token;
+
+        final streamed =
+            await request.send().timeout(const Duration(seconds: 600));
+        final body = await streamed.stream.bytesToString();
+
+        if (streamed.statusCode == 200) {
+          final data = jsonDecode(body);
+          if (data is Map && data['error'] != null) {
+            throw Exception(data['error']);
+          }
+          _preferredHostIndex = idx;
+          return;
+        }
+        lastError = Exception('Error HTTP ${streamed.statusCode}');
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    // Respaldo final por JSON base64 si multipart falló en ambos hosts
+    final base64Resp = await addContent(
+      token,
+      {
+        'section': section,
+        'content_type': contentType,
+        if (targetFolder != null) 'target_folder': targetFolder,
+        'filename': fileName,
+        'file_base64': base64Encode(bytes),
+      },
+      timeout: const Duration(seconds: 600),
+    );
+    if (base64Resp.statusCode != 200) {
+      throw lastError ?? Exception('Error HTTP ${base64Resp.statusCode}');
+    }
+    final data = jsonDecode(base64Resp.body);
+    if (data is Map && data['error'] != null) {
+      throw Exception(data['error']);
+    }
+  }
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -23,37 +254,97 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: kInemGreen,
+      primary: kInemGreen,
+      secondary: kInemGold,
+      surface: Colors.white,
+    );
+
     return MaterialApp(
       title: 'Colegio INEM Soledad',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        primarySwatch: Colors.green,
-        scaffoldBackgroundColor: Colors.white,
-        textTheme: const TextTheme(
-          bodyMedium: TextStyle(color: Colors.black),
-          headlineSmall:
-              TextStyle(color: Colors.black, fontWeight: FontWeight.bold),
+        useMaterial3: true,
+        colorScheme: colorScheme,
+        scaffoldBackgroundColor: kSurfaceBg,
+        appBarTheme: const AppBarTheme(
+          backgroundColor: kInemGreen,
+          foregroundColor: Colors.white,
+          elevation: 0,
+          centerTitle: false,
+          iconTheme: IconThemeData(color: Colors.white),
+          titleTextStyle: TextStyle(
+            color: Colors.white,
+            fontSize: 19,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.2,
+          ),
+        ),
+        cardTheme: CardThemeData(
+          color: Colors.white,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: Colors.black.withValues(alpha: 0.06)),
+          ),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: const Color(0xFFF7FAF8),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: Colors.grey.shade300),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: Colors.grey.shade300),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: const BorderSide(color: kInemGreen, width: 2),
+          ),
+        ),
+        elevatedButtonTheme: ElevatedButtonThemeData(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: kInemGreen,
+            foregroundColor: Colors.white,
+            elevation: 0,
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+            textStyle: const TextStyle(
+              fontWeight: FontWeight.w600,
+              fontSize: 14,
+            ),
+          ),
         ),
       ),
       home: const LoginScreen(),
-      debugShowCheckedModeBanner: false,
     );
   }
 }
 
+// ============================================================================
+// PANTALLA DE INICIO DE SESIÓN PRO MAX
+// ============================================================================
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
   @override
-  _LoginScreenState createState() => _LoginScreenState();
+  State<LoginScreen> createState() => _LoginScreenState();
 }
 
 class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _usernameController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
+  final Connectivity _connectivity = Connectivity();
+
   String? _errorMessage;
   bool _isLoading = false;
+  bool _obscurePassword = true;
   bool _isAutoLoginAttempted = false;
-  final Connectivity _connectivity = Connectivity();
 
   @override
   void initState() {
@@ -61,21 +352,28 @@ class _LoginScreenState extends State<LoginScreen> {
     _checkConnectionAndLoadCredentials();
   }
 
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
   Future<void> _checkConnectionAndLoadCredentials() async {
     try {
-      final connectivityResult = await _connectivity.checkConnectivity();
-      if (connectivityResult == ConnectivityResult.none) {
+      final result = await _connectivity.checkConnectivity();
+      if (result == ConnectivityResult.none) {
         if (mounted) {
           setState(() {
             _errorMessage =
-                "No hay conexión a internet. Conéctate e intenta nuevamente.";
+                'Sin conexión a internet. Verifica tus datos o Wi-Fi.';
           });
         }
         return;
       }
       await _loadCachedCredentials();
-    } catch (e) {
-      // Ignorar
+    } catch (_) {
+      await _loadCachedCredentials();
     }
   }
 
@@ -85,19 +383,19 @@ class _LoginScreenState extends State<LoginScreen> {
       final prefs = await SharedPreferences.getInstance();
       final cachedUser = prefs.getString('cached_username');
       final cachedPass = prefs.getString('cached_password');
-      if (cachedUser != null && cachedPass != null) {
+      if (cachedUser != null && cachedPass != null && mounted) {
         setState(() {
           _usernameController.text = cachedUser;
           _passwordController.text = cachedPass;
         });
         _isAutoLoginAttempted = true;
-        Future.delayed(const Duration(seconds: 1), () {
+        Future.delayed(const Duration(milliseconds: 500), () {
           if (mounted && _usernameController.text.isNotEmpty) {
             _login(isAutoLogin: true);
           }
         });
       }
-    } catch (e) {
+    } catch (_) {
       _isAutoLoginAttempted = true;
     }
   }
@@ -107,9 +405,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('cached_username', username);
       await prefs.setString('cached_password', password);
-    } catch (e) {
-      // Ignorar
-    }
+    } catch (_) {}
   }
 
   Future<void> _clearCachedCredentials() async {
@@ -117,26 +413,25 @@ class _LoginScreenState extends State<LoginScreen> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('cached_username');
       await prefs.remove('cached_password');
-    } catch (e) {
-      // Ignorar
-    }
+    } catch (_) {}
   }
 
   Future<void> _login({bool isAutoLogin = false}) async {
     final connectivityResult = await _connectivity.checkConnectivity();
     if (connectivityResult == ConnectivityResult.none) {
-      setState(() {
-        _errorMessage =
-            "No hay conexión a internet. Conéctate e intenta nuevamente.";
-        _isLoading = false;
-      });
+      if (mounted) {
+        setState(() {
+          _errorMessage =
+              'No hay conexión a internet. Conéctate e intenta nuevamente.';
+          _isLoading = false;
+        });
+      }
       return;
     }
 
-    if (_usernameController.text.isEmpty || _passwordController.text.isEmpty) {
-      setState(() {
-        _errorMessage = "Por favor, completa todos los campos";
-      });
+    if (_usernameController.text.trim().isEmpty ||
+        _passwordController.text.isEmpty) {
+      setState(() => _errorMessage = 'Por favor, completa usuario y contraseña.');
       return;
     }
 
@@ -145,87 +440,75 @@ class _LoginScreenState extends State<LoginScreen> {
       _errorMessage = null;
     });
 
-    final timeoutDuration = isAutoLogin
-        ? const Duration(seconds: 8)
-        : (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-            ? const Duration(seconds: 15)
-            : const Duration(seconds: 25);
+    final timeout = isAutoLogin
+        ? const Duration(seconds: 12)
+        : const Duration(seconds: 18);
 
     try {
-      final response = await http
-          .post(
-            Uri.parse("https://inem-proxy-api.onrender.com/api/login.php"),
-            headers: {
-              "Content-Type": "application/json",
-              "Accept": "application/json",
-              "Connection": "close",
-            },
-            body: jsonEncode({
-              "username": _usernameController.text.trim(),
-              "password": _passwordController.text,
-            }),
-          )
-          .timeout(timeoutDuration);
-
-      http.Client().close();
+      final response = await InemApiClient.login(
+        _usernameController.text.trim(),
+        _passwordController.text,
+        timeout: timeout,
+      );
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
-        if (data["success"] == true && data["token"] != null) {
-          if (!isAutoLogin) {
-            await _cacheCredentials(
-                _usernameController.text.trim(), _passwordController.text);
-          }
+        if (data['success'] == true && data['token'] != null) {
+          await _cacheCredentials(
+            _usernameController.text.trim(),
+            _passwordController.text,
+          );
           if (!mounted) return;
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
-              builder: (context) => HomeScreen(token: data["token"]),
+              builder: (_) => HomeScreen(token: data['token'].toString()),
             ),
           );
         } else {
           if (isAutoLogin) {
             await _clearCachedCredentials();
+            _usernameController.clear();
+            _passwordController.clear();
+          }
+          if (mounted) {
             setState(() {
-              _usernameController.clear();
-              _passwordController.clear();
+              _errorMessage =
+                  data['error']?.toString() ?? 'Usuario o contraseña incorrectos.';
             });
           }
-          final errorMsg =
-              data["error"]?.toString() ?? "Credenciales inválidas";
-          if (errorMsg.toLowerCase().contains("token") ||
-              errorMsg.toLowerCase().contains("sesión") ||
-              errorMsg.toLowerCase().contains("expired")) {
-            await _clearCachedCredentials();
-          }
-          setState(() {
-            _errorMessage = errorMsg;
-          });
         }
       } else if (response.statusCode == 401) {
         await _clearCachedCredentials();
-        setState(() {
-          _errorMessage = "Credenciales inválidas o sesión expirada";
-          _usernameController.clear();
-          _passwordController.clear();
-        });
+        if (mounted) {
+          setState(() {
+            _errorMessage = 'Credenciales inválidas o sesión expirada.';
+            _usernameController.clear();
+            _passwordController.clear();
+          });
+        }
       } else {
-        setState(() {
-          _errorMessage = "Error del servidor (${response.statusCode})";
-        });
+        if (mounted) {
+          setState(() {
+            _errorMessage = 'Error del servidor (${response.statusCode}).';
+          });
+        }
       }
     } on TimeoutException {
-      if (isAutoLogin) {
-        setState(() => _errorMessage = null);
-      } else {
-        setState(() =>
-            _errorMessage = "Tiempo de espera agotado. Verifica tu conexión.");
+      if (mounted) {
+        setState(() {
+          _errorMessage = isAutoLogin
+              ? null
+              : 'Tiempo de espera agotado. Intenta nuevamente.';
+        });
       }
-    } on http.ClientException catch (e) {
-      setState(() => _errorMessage = "Error de conexión: ${e.message}");
-    } catch (e) {
-      setState(
-          () => _errorMessage = "Error: ${e.toString().split('\n').first}");
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _errorMessage =
+              'No se pudo conectar con el servidor. Verifica tu señal de internet e intenta otra vez.';
+        });
+      }
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -241,175 +524,225 @@ class _LoginScreenState extends State<LoginScreen> {
     });
   }
 
-  Future<void> _retryConnection() async {
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-    });
-    await Future.delayed(const Duration(milliseconds: 500));
-    await _checkConnectionAndLoadCredentials();
-    if (mounted) setState(() => _isLoading = false);
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
+      backgroundColor: kSurfaceBg,
+      body: SingleChildScrollView(
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Text(
-              "INEM Soledad",
-              style: TextStyle(
-                  fontSize: 32,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF008000)),
-            ),
-            const SizedBox(height: 20),
-            if (_errorMessage != null && _errorMessage!.contains("conexión"))
-              Card(
-                color: Colors.orange[50],
-                child: Padding(
-                  padding: const EdgeInsets.all(8.0),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.wifi_off, color: Colors.orange),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          _errorMessage!,
-                          style: const TextStyle(color: Colors.orange),
+            // Cabecera degradada institucional
+            Container(
+              width: double.infinity,
+              padding: EdgeInsets.only(
+                top: MediaQuery.of(context).padding.top + 36,
+                bottom: 42,
+                left: 24,
+                right: 24,
+              ),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [kInemGreenDark, kInemGreen, Color(0xFF149448)],
+                ),
+                borderRadius: BorderRadius.only(
+                  bottomLeft: Radius.circular(32),
+                  bottomRight: Radius.circular(32),
+                ),
+              ),
+              child: Column(
+                children: [
+                  Container(
+                    width: 108,
+                    height: 108,
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.22),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: ClipOval(
+                      child: Image.asset(
+                        'assets/logo_inem.png',
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const Icon(
+                          Icons.school_rounded,
+                          size: 52,
+                          color: kInemGreen,
                         ),
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.refresh, color: Colors.green),
-                        onPressed: _retryConnection,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Colegio INEM Soledad',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: kInemGold.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(999),
+                      border:
+                          Border.all(color: kInemGold.withValues(alpha: 0.65)),
+                    ),
+                    child: const Text(
+                      'Panel de Administración Web',
+                      style: TextStyle(
+                        color: kInemGold,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
                       ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Tarjeta de inicio de sesión
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 24, 20, 28),
+              child: Card(
+                elevation: 4,
+                shadowColor: Colors.black.withValues(alpha: 0.08),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(22),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Text(
+                        'Iniciar sesión',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          color: kTextDark,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Administra la portada, comunicados, galería y videos en tiempo real.',
+                        style: TextStyle(fontSize: 13, color: kTextMuted),
+                      ),
+                      const SizedBox(height: 20),
+                      TextField(
+                        controller: _usernameController,
+                        textInputAction: TextInputAction.next,
+                        decoration: const InputDecoration(
+                          labelText: 'Usuario',
+                          prefixIcon:
+                              Icon(Icons.person_outline_rounded, color: kInemGreen),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _passwordController,
+                        obscureText: _obscurePassword,
+                        onSubmitted: (_) => _login(isAutoLogin: false),
+                        decoration: InputDecoration(
+                          labelText: 'Contraseña',
+                          prefixIcon: const Icon(Icons.lock_outline_rounded,
+                              color: kInemGreen),
+                          suffixIcon: IconButton(
+                            icon: Icon(
+                              _obscurePassword
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                              color: kTextMuted,
+                            ),
+                            onPressed: () => setState(
+                                () => _obscurePassword = !_obscurePassword),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      if (_isLoading)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 10),
+                          child: Column(
+                            children: [
+                              CircularProgressIndicator(color: kInemGreen),
+                              SizedBox(height: 10),
+                              Text(
+                                'Conectando con el colegio...',
+                                style:
+                                    TextStyle(color: kTextMuted, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        ElevatedButton.icon(
+                          onPressed: () => _login(isAutoLogin: false),
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 15),
+                          ),
+                          icon: const Icon(Icons.login_rounded),
+                          label: const Text(
+                            'Ingresar al Panel',
+                            style: TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      if (_usernameController.text.isNotEmpty && !_isLoading)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: TextButton(
+                            onPressed: _useDifferentAccount,
+                            child: Text(
+                              '¿No eres ${_usernameController.text}? Cambiar cuenta',
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        ),
+                      if (_errorMessage != null && _errorMessage!.isNotEmpty)
+                        Container(
+                          margin: const EdgeInsets.only(top: 14),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Colors.red.shade50,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.red.shade200),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.wifi_off_rounded,
+                                  color: Colors.red.shade700, size: 20),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  _errorMessage!,
+                                  style: TextStyle(
+                                    color: Colors.red.shade900,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                     ],
                   ),
                 ),
               ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _usernameController,
-              decoration: InputDecoration(
-                labelText: "Usuario",
-                border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                filled: true,
-                fillColor: const Color(0xFFFFC107).withOpacity(0.2),
-                prefixIcon: const Icon(Icons.person, color: Colors.green),
-              ),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _passwordController,
-              obscureText: true,
-              decoration: InputDecoration(
-                labelText: "Contraseña",
-                border:
-                    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                filled: true,
-                fillColor: const Color(0xFFFFC107).withOpacity(0.2),
-                prefixIcon: const Icon(Icons.lock, color: Colors.green),
-              ),
-            ),
-            const SizedBox(height: 20),
-            if (_isLoading)
-              Column(
-                children: [
-                  const CircularProgressIndicator(),
-                  const SizedBox(height: 10),
-                  const Text("Conectando...",
-                      style: TextStyle(color: Colors.grey)),
-                  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-                    const Padding(
-                      padding: EdgeInsets.all(8.0),
-                      child: Text(
-                        "Si tarda mucho, intenta reiniciar la app",
-                        style: TextStyle(fontSize: 12, color: Colors.grey),
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                ],
-              )
-            else
-              ElevatedButton(
-                onPressed: () => _login(isAutoLogin: false),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF008000),
-                  foregroundColor: Colors.white,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 40, vertical: 15),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10)),
-                  elevation: 5,
-                ),
-                child: const Text(
-                  "Iniciar Sesión",
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-              ),
-            if (_usernameController.text.isNotEmpty)
-              TextButton(
-                onPressed: _useDifferentAccount,
-                child: Text(
-                  "¿No eres ${_usernameController.text}? Usar otra cuenta",
-                  style: const TextStyle(color: Colors.blue, fontSize: 14),
-                ),
-              ),
-            if (_errorMessage != null &&
-                !_errorMessage!.contains("conexión") &&
-                _errorMessage!.isNotEmpty)
-              Container(
-                margin: const EdgeInsets.only(top: 15),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.red[50],
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.red[100]!),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.error_outline,
-                        color: Colors.red, size: 20),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        _errorMessage!,
-                        style: const TextStyle(color: Colors.red),
-                        textAlign: TextAlign.left,
-                      ),
-                    ),
-                    if (_errorMessage!.contains("inválidas") ||
-                        _errorMessage!.contains("Credenciales"))
-                      IconButton(
-                        icon: const Icon(Icons.refresh,
-                            color: Colors.green, size: 20),
-                        onPressed: _useDifferentAccount,
-                      ),
-                  ],
-                ),
-              ),
-            if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-              const Padding(
-                padding: EdgeInsets.only(top: 20),
-                child: Column(
-                  children: [
-                    Divider(),
-                    Text("Si tienes problemas para entrar:",
-                        style: TextStyle(fontSize: 12, color: Colors.grey)),
-                    SizedBox(height: 5),
-                    Text("1. Verifica tu conexión a internet",
-                        style: TextStyle(fontSize: 11, color: Colors.grey)),
-                    Text("2. Cierra completamente la app y vuelve a abrir",
-                        style: TextStyle(fontSize: 11, color: Colors.grey)),
-                    Text("3. Usa 'Usar otra cuenta' si hay problemas",
-                        style: TextStyle(fontSize: 11, color: Colors.grey)),
-                  ],
-                ),
-              ),
           ],
         ),
       ),
@@ -417,107 +750,188 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 }
 
+// ============================================================================
+// PANEL PRINCIPAL PRO MAX (5 PESTAÑAS + CACHÉ + CONEXIÓN RESILIENTE)
+// ============================================================================
 class HomeScreen extends StatefulWidget {
   final String token;
   const HomeScreen({super.key, required this.token});
 
   @override
-  _HomeScreenState createState() => _HomeScreenState();
+  State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  static const String _cacheKey = 'cached_website_content_v1';
+
   List<dynamic> _content = [];
-  bool _isLoading = true;
-  String? _errorMessage;
-  final PageController _pageController = PageController();
-  Timer? _timer;
+  bool _isInitialLoading = true;
+  bool _isRefreshing = false;
+  bool _isOfflineMode = false;
+  String? _blockingError;
+
+  int _selectedTab = 0;
   Timer? _syncTimer;
-  int _currentPage = 0;
+
   final ImagePicker _picker = ImagePicker();
-  bool _isUploadingAviso = false;
-  bool _isUploadingHero = false;
-  bool _isUploadingMedia = false;
+  bool _isUploading = false;
   String _uploadStatusText = '';
 
   @override
   void initState() {
     super.initState();
-    _initializeApp();
-  }
-
-  void _initializeApp() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _fetchContent();
-      _startAutoScroll();
-      _startAutoSync();
-    });
+    _bootstrap();
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
     _syncTimer?.cancel();
-    _pageController.dispose();
     super.dispose();
   }
 
-  void _startAutoSync() {
-    _syncTimer = Timer.periodic(const Duration(seconds: 20), (timer) {
-      if (mounted && !_isLoading) _fetchContent();
+  Future<void> _bootstrap() async {
+    // 1) Cargar copia en caché primero para que nunca salga pantalla en blanco
+    await _loadCachedContent();
+    // 2) Sincronizar con el servidor en vivo
+    await _fetchContent(silent: _content.isNotEmpty);
+    // 3) Sincronización silenciosa cada 45 segundos (nunca borra la pantalla si falla)
+    _syncTimer = Timer.periodic(const Duration(seconds: 45), (_) {
+      if (mounted && !_isUploading && !_isRefreshing) {
+        _fetchContent(silent: true);
+      }
     });
   }
 
-  Future<void> _fetchContent() async {
+  Future<void> _loadCachedContent() async {
     try {
-      final response = await http.get(
-        Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-        headers: {"Authorization": widget.token},
-      ).timeout(const Duration(seconds: 20));
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_cacheKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List && mounted) {
+          setState(() {
+            _content = decoded;
+            _isInitialLoading = false;
+          });
+        }
+      }
+    } catch (_) {}
+  }
 
+  Future<void> _saveCachedContent(List<dynamic> data) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_cacheKey, jsonEncode(data));
+    } catch (_) {}
+  }
+
+  Future<void> _fetchContent({bool silent = false}) async {
+    if (!silent && mounted) {
+      setState(() {
+        _isRefreshing = true;
+        if (_content.isEmpty) _isInitialLoading = true;
+      });
+    }
+
+    try {
+      final response = await InemApiClient.getContent(widget.token);
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is List) {
-          setState(() {
-            _content = data;
-            _isLoading = false;
-            _errorMessage = null;
-          });
-        } else {
-          throw Exception("Formato de datos inválido");
+          await _saveCachedContent(data);
+          if (mounted) {
+            setState(() {
+              _content = data;
+              _isInitialLoading = false;
+              _isRefreshing = false;
+              _isOfflineMode = false;
+              _blockingError = null;
+            });
+          }
+          return;
         }
-      } else {
-        throw Exception("Error HTTP: ${response.statusCode}");
       }
-    } catch (e) {
+      throw Exception('Error HTTP ${response.statusCode}');
+    } catch (_) {
+      if (!mounted) return;
       setState(() {
-        _errorMessage = "Error al cargar contenido: $e";
-        _isLoading = false;
+        _isInitialLoading = false;
+        _isRefreshing = false;
+        if (_content.isNotEmpty) {
+          // Mantener todos los módulos visibles; solo avisar discretamente
+          _isOfflineMode = true;
+          _blockingError = null;
+        } else {
+          _blockingError =
+              'No fue posible conectar con el servidor del colegio. Verifica tu conexión a internet e intenta de nuevo.';
+        }
       });
     }
   }
 
-  void _startAutoScroll() {
-    _timer = Timer.periodic(const Duration(seconds: 3), (timer) {
-      final galleryImgs = _getSectionContent("image")
-          .where((item) => item["section"] == "gallery")
-          .toList();
-      if (galleryImgs.isNotEmpty && mounted && _pageController.hasClients) {
-        _currentPage = (_currentPage + 1) % galleryImgs.length;
-        _pageController.animateToPage(
-          _currentPage,
-          duration: const Duration(milliseconds: 500),
-          curve: Curves.easeInOut,
-        );
-      }
-    });
+  void _showSnack(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            Icon(
+              isError ? Icons.error_outline_rounded : Icons.check_circle_rounded,
+              color: Colors.white,
+              size: 20,
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Text(message)),
+          ],
+        ),
+        backgroundColor: isError ? Colors.red.shade700 : kInemGreenDark,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    );
   }
 
-  List<dynamic> _getSectionContent(String type) {
-    return _content.where((item) => item["content_type"] == type).toList();
+  // Filtros por sección
+  List<dynamic> _getHeroItems() =>
+      _content.where((i) => i['section'] == 'hero').toList().reversed.toList();
+
+  List<dynamic> _getAvisoItems() => _content
+      .where((i) => i['content_type'] == 'image' && i['section'] == 'aviso')
+      .toList()
+      .reversed
+      .toList();
+
+  List<dynamic> _getTextItems() =>
+      _content.where((i) => i['content_type'] == 'text').toList();
+
+  List<dynamic> _getGalleryItems() => _content
+      .where((i) => i['content_type'] == 'image' && i['section'] == 'gallery')
+      .toList()
+      .reversed
+      .toList();
+
+  List<dynamic> _getVideoItems() => _content
+      .where((i) => i['content_type'] == 'video' && i['section'] != 'hero')
+      .toList()
+      .reversed
+      .toList();
+
+  Map<String, dynamic>? _getSocialLinkItem(String section) {
+    final matches = _content
+        .where((i) => i['content_type'] == 'link' && i['section'] == section)
+        .toList();
+    if (matches.isEmpty) return null;
+    return Map<String, dynamic>.from(matches.last);
   }
 
-  List<dynamic> _getHeroContent() {
-    return _content.where((item) => item["section"] == "hero").toList();
+  // Utilidades URL y Video
+  String _normalizeExternalUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    return 'https://$trimmed';
   }
 
   String _normalizeYouTubeUrl(String rawUrl) {
@@ -538,700 +952,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return trimmed;
   }
 
-  Future<File> _prepareVideoForWeb(File originalFile) async {
-    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) {
-      return originalFile;
-    }
-    try {
-      if (mounted) {
-        setState(() => _uploadStatusText = 'Optimizando video para la web...');
-      }
-      final info = await VideoCompress.compressVideo(
-        originalFile.path,
-        quality: VideoQuality.MediumQuality,
-        deleteOrigin: false,
-        includeAudio: true,
-      );
-      if (info != null && info.file != null && await info.file!.exists()) {
-        return info.file!;
-      }
-    } catch (_) {
-      // Si falla la compresión, se sube el archivo original
-    }
-    return originalFile;
-  }
-
-  Future<void> _addContent(String section, String type, String value) async {
-    try {
-      final response = await http
-          .post(
-            Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": widget.token,
-            },
-            body: jsonEncode({
-              "section": section,
-              "content_type": type,
-              "content_value": value,
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        if (data["error"] != null) throw Exception(data["error"]);
-        _fetchContent();
-      } else {
-        throw Exception("Error HTTP: ${response.statusCode}");
-      }
-    } catch (e) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text("Error: $e")));
-    }
-  }
-
-  // CORRECCIÓN: Windows usa multipart (sin overhead base64), móvil usa base64
-  Future<void> _uploadBytes({
-    required File file,
-    required String section,
-    required String contentType,
-    required String fileName,
-    String? targetFolder,
-  }) async {
-    final bytes = await file.readAsBytes();
-    final bool useMultipart = !kIsWeb && Platform.isWindows;
-
-    if (useMultipart) {
-      var request = http.MultipartRequest(
-        'POST',
-        Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-      );
-
-      request.fields['section'] = section;
-      request.fields['content_type'] = contentType;
-      if (targetFolder != null) {
-        request.fields['target_folder'] = targetFolder;
-      }
-
-      final mimeType = lookupMimeType(file.path) ??
-          (contentType == 'image' ? 'image/jpeg' : 'video/mp4');
-
-      request.files.add(http.MultipartFile.fromBytes(
-        'file',
-        bytes,
-        filename: fileName,
-        contentType: MediaType.parse(mimeType),
-      ));
-
-      request.headers['Authorization'] = widget.token;
-
-      var response = await request.send().timeout(const Duration(seconds: 600));
-      final responseBody = await response.stream.bytesToString();
-
-      if (response.statusCode != 200) {
-        throw 'Error HTTP: ${response.statusCode} - $responseBody';
-      }
-      try {
-        var data = jsonDecode(responseBody);
-        if (data['error'] != null) throw data['error'];
-      } catch (_) {
-        throw 'Respuesta inválida del servidor: $responseBody';
-      }
-    } else {
-      final response = await http
-          .post(
-            Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": widget.token,
-            },
-            body: jsonEncode({
-              "section": section,
-              "content_type": contentType,
-              if (targetFolder != null) "target_folder": targetFolder,
-              "filename": fileName,
-              "file_base64": base64Encode(bytes),
-            }),
-          )
-          .timeout(const Duration(seconds: 600));
-
-      if (response.statusCode != 200) {
-        throw 'Error HTTP: ${response.statusCode} - ${response.body}';
-      }
-      try {
-        final data = jsonDecode(response.body);
-        if (data['error'] != null) throw data['error'];
-      } catch (_) {
-        throw 'Respuesta inválida del servidor: ${response.body}';
-      }
-    }
-  }
-
-  // CORRECCIÓN: usa _uploadBytes, límite 200MB, timeout 10 min, compresión MP4 en móvil
-  Future<void> _uploadFile(bool isImage,
-      {String section = 'gallery',
-      String? customFileName,
-      String? targetFolder}) async {
-    final bool isHero = section == 'hero';
-    if (isHero && _isUploadingHero) return;
-    if (!isHero && _isUploadingMedia) return;
-
-    try {
-      final pickedFile = isImage
-          ? await _picker.pickImage(source: ImageSource.gallery)
-          : await _picker.pickVideo(
-              source: ImageSource.gallery,
-              maxDuration: const Duration(minutes: 20),
-            );
-
-      if (pickedFile == null) return;
-
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = true;
-          } else {
-            _isUploadingMedia = true;
-          }
-          _uploadStatusText =
-              isImage ? 'Subiendo imagen...' : 'Preparando video...';
-        });
-      }
-
-      File file = File(pickedFile.path);
-      String fileName = customFileName ?? pickedFile.name;
-
-      if (!isImage) {
-        final prepared = await _prepareVideoForWeb(file);
-        if (prepared.path != file.path) {
-          file = prepared;
-          final baseName = fileName.contains('.')
-              ? fileName.substring(0, fileName.lastIndexOf('.'))
-              : fileName;
-          fileName = '$baseName.mp4';
-        }
-      }
-
-      final fileSize = await file.length();
-      final maxSize = isImage ? 10000000 : 200000000; // 10MB imagen / 200MB video
-
-      if (fileSize > maxSize) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(
-                  '${isImage ? "Imagen" : "Video"} demasiado grande (máx ${isImage ? "10MB" : "200MB"}) - Tamaño actual: ${(fileSize / 1000000).toStringAsFixed(2)}MB')),
-        );
-        return;
-      }
-
-      if (mounted) {
-        setState(() {
-          _uploadStatusText =
-              isImage ? 'Subiendo imagen...' : 'Subiendo video...';
-        });
-      }
-
-      final contentType = isImage ? 'image' : 'video';
-
-      await _uploadBytes(
-        file: file,
-        section: section,
-        contentType: contentType,
-        fileName: fileName,
-        targetFolder: targetFolder,
-      );
-
-      await _fetchContent();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text(
-                '${isImage ? "Imagen" : "Video"} subido exitosamente${isHero ? " a la portada" : ""}')),
-      );
-    } catch (e) {
-      String msg = e.toString();
-      if (msg.contains('FormatException') ||
-          msg.contains('Respuesta inválida')) {
-        msg =
-            'El servidor rechazó el archivo. Posiblemente el proxy tiene límite de ~100MB. Intenta con un video más corto o usa un enlace de YouTube.';
-      }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Error al subir: $msg')));
-    } finally {
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = false;
-          } else {
-            _isUploadingMedia = false;
-          }
-          _uploadStatusText = '';
-        });
-      }
-    }
-  }
-
-  Future<void> _uploadImageFromCamera({String section = 'gallery'}) async {
-    final bool isHero = section == 'hero';
-    try {
-      final pickedFile = await _picker.pickImage(
-        source: ImageSource.camera,
-        maxWidth: 1920,
-        maxHeight: 1080,
-        imageQuality: 85,
-      );
-      if (pickedFile == null) return;
-
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = true;
-          } else {
-            _isUploadingMedia = true;
-          }
-          _uploadStatusText = 'Subiendo foto...';
-        });
-      }
-
-      final file = File(pickedFile.path);
-      final fileSize = await file.length();
-      if (fileSize > 10000000) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(
-                  'Imagen demasiado grande (máx 10MB) - Tamaño: ${(fileSize / 1000000).toStringAsFixed(2)}MB')),
-        );
-        return;
-      }
-
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-      await _uploadBytes(
-        file: file,
-        section: section,
-        contentType: 'image',
-        fileName: '${isHero ? "portada" : "foto"}_$timestamp.jpg',
-      );
-
-      await _fetchContent();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text(
-                'Foto tomada y subida exitosamente${isHero ? " a la portada" : ""}')),
-      );
-    } catch (e) {
-      String msg = e.toString();
-      if (msg.contains('FormatException') ||
-          msg.contains('Respuesta inválida')) {
-        msg =
-            'El servidor rechazó el archivo. Posiblemente supera el límite del proxy.';
-      }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Error al tomar foto: $msg')));
-    } finally {
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = false;
-          } else {
-            _isUploadingMedia = false;
-          }
-          _uploadStatusText = '';
-        });
-      }
-    }
-  }
-
-  // CORRECCIÓN: usa _uploadBytes, límite 200MB y compresión MP4
-  Future<void> _uploadVideoFromCamera({String section = 'videos'}) async {
-    final bool isHero = section == 'hero';
-    try {
-      final pickedFile = await _picker.pickVideo(
-        source: ImageSource.camera,
-        maxDuration: const Duration(minutes: 20),
-      );
-      if (pickedFile == null) return;
-
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = true;
-          } else {
-            _isUploadingMedia = true;
-          }
-          _uploadStatusText = 'Optimizando video grabado...';
-        });
-      }
-
-      File file = File(pickedFile.path);
-      file = await _prepareVideoForWeb(file);
-      final fileSize = await file.length();
-
-      if (fileSize > 200000000) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(
-                  'Video demasiado grande (máx 200MB) - Tamaño actual: ${(fileSize / 1000000).toStringAsFixed(2)}MB')),
-        );
-        return;
-      }
-
-      if (mounted) {
-        setState(() => _uploadStatusText = 'Subiendo video...');
-      }
-
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-      await _uploadBytes(
-        file: file,
-        section: section,
-        contentType: 'video',
-        fileName: '${isHero ? "portada_video" : "video"}_$timestamp.mp4',
-      );
-
-      await _fetchContent();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text(
-                'Video grabado y subido exitosamente${isHero ? " a la portada" : ""}')),
-      );
-    } catch (e) {
-      String msg = e.toString();
-      if (msg.contains('FormatException') ||
-          msg.contains('Respuesta inválida')) {
-        msg =
-            'El servidor rechazó el archivo. Posiblemente el proxy tiene límite de ~100MB. Intenta con un video más corto o usa un enlace de YouTube.';
-      }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Error al grabar video: $msg')));
-    } finally {
-      if (mounted) {
-        setState(() {
-          if (isHero) {
-            _isUploadingHero = false;
-          } else {
-            _isUploadingMedia = false;
-          }
-          _uploadStatusText = '';
-        });
-      }
-    }
-  }
-
-  Future<void> _uploadImage({String section = 'gallery'}) async =>
-      await _uploadFile(true, section: section);
-  Future<void> _uploadVideo({String section = 'videos'}) async =>
-      await _uploadFile(false, section: section);
-
-  Future<void> _uploadAvisoImage() async {
-    if (_isUploadingAviso) return;
-    setState(() => _isUploadingAviso = true);
-
-    try {
-      final pickedFile = await _picker.pickImage(source: ImageSource.gallery);
-      if (pickedFile == null) {
-        setState(() => _isUploadingAviso = false);
-        return;
-      }
-
-      final file = File(pickedFile.path);
-      final fileSize = await file.length();
-      if (fileSize > 10000000) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Imagen demasiado grande (máx 10MB)')),
-        );
-        setState(() => _isUploadingAviso = false);
-        return;
-      }
-
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-      await _uploadBytes(
-        file: file,
-        section: 'aviso',
-        contentType: 'image',
-        fileName: 'aviso_$timestamp.jpg',
-        targetFolder: 'aviso',
-      );
-
-      await _fetchContent();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Aviso subido exitosamente')),
-      );
-    } catch (e) {
-      String msg = e.toString();
-      if (msg.contains('FormatException') ||
-          msg.contains('Respuesta inválida')) {
-        msg = 'El servidor rechazó el archivo.';
-      }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Error al subir aviso: $msg')));
-    } finally {
-      if (mounted) setState(() => _isUploadingAviso = false);
-    }
-  }
-
-  void _showImageUploadDialog({String section = 'gallery'}) {
-    final bool isHero = section == 'hero';
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(isHero ? "Subir Imagen a Portada" : "Subir Imagen"),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text("¿Cómo deseas subir la imagen?"),
-            SizedBox(height: 10),
-            Text(
-              "Límite: 10MB | Cualquier formato de imagen (JPG, PNG, WEBP, GIF, HEIC, AVIF, etc.)",
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _uploadImage(section: section);
-            },
-            child: const Text("Desde Galería"),
-          ),
-          if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(context);
-                _uploadImageFromCamera(section: section);
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-              ),
-              child: const Text("Tomar Foto",
-                  style: TextStyle(color: Colors.white)),
-            ),
-        ],
-      ),
-    );
-  }
-
-  void _showVideoUploadDialog({String section = 'videos'}) {
-    final bool isHero = section == 'hero';
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(isHero ? "Subir Video a Portada" : "Subir Video Local"),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text("¿Cómo deseas subir el video?"),
-            SizedBox(height: 10),
-            Text(
-              "Límite: 200MB | Hasta 20 min | Cualquier formato (se optimiza automáticamente a MP4 para la web)",
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _uploadVideo(section: section);
-            },
-            child: const Text("Desde Galería"),
-          ),
-          if (!kIsWeb && (Platform.isAndroid || Platform.isIOS))
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(context);
-                _uploadVideoFromCamera(section: section);
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-              ),
-              child: const Text("Grabar Video",
-                  style: TextStyle(color: Colors.white)),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _editContent(
-      int id, String section, String type, String value) async {
-    try {
-      final response = await http
-          .put(
-            Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": widget.token,
-            },
-            body: jsonEncode({"id": id, "content_value": value}),
-          )
-          .timeout(const Duration(seconds: 20));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        if (data["error"] != null) throw Exception(data["error"]);
-        _fetchContent();
-      } else {
-        throw Exception("Error HTTP: ${response.statusCode}");
-      }
-    } catch (e) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text("Error al editar: $e")));
-    }
-  }
-
-  Future<void> _deleteContent(int id) async {
-    try {
-      final response = await http
-          .delete(
-            Uri.parse("https://inem-proxy-api.onrender.com/api/api/api.php"),
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": widget.token,
-            },
-            body: jsonEncode({"id": id}),
-          )
-          .timeout(const Duration(seconds: 20));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        if (data["error"] != null) throw Exception(data["error"]);
-        _fetchContent();
-      } else {
-        throw Exception("Error HTTP: ${response.statusCode}");
-      }
-    } catch (e) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text("Error al eliminar: $e")));
-    }
-  }
-
-  void _showEditContentDialog(
-      int id, String section, String type, String currentValue) {
-    final controller = TextEditingController(text: currentValue);
-    final bool isLongText = type == "text";
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(isLongText
-            ? "Editar Texto (${section == 'social' ? 'Redes Sociales' : 'Banner'})"
-            : "Editar Contenido"),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: SingleChildScrollView(
-            child: TextField(
-              controller: controller,
-              minLines: isLongText ? 5 : 1,
-              maxLines: isLongText ? 14 : 3,
-              keyboardType:
-                  isLongText ? TextInputType.multiline : TextInputType.url,
-              decoration: InputDecoration(
-                labelText: isLongText ? "Contenido (sin límite)" : "Nuevo Valor",
-                border: const OutlineInputBorder(),
-                alignLabelWithHint: isLongText,
-              ),
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancelar")),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white),
-            onPressed: () {
-              final raw = controller.text.trim();
-              if (raw.isNotEmpty) {
-                final finalValue = type == "video" &&
-                        (raw.contains('youtube.com') || raw.contains('youtu.be'))
-                    ? _normalizeYouTubeUrl(raw)
-                    : raw;
-                _editContent(id, section, type, finalValue);
-              }
-              Navigator.pop(context);
-            },
-            child: const Text("Guardar"),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _addText(String section) {
-    final controller = TextEditingController();
-    final bool isSocial = section == "social";
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(isSocial
-            ? "Agregar Contenido a Redes Sociales"
-            : "Agregar Texto al Banner"),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (isSocial)
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      "Puedes escribir todo el texto que quieras con párrafos; en la web crecerá hacia abajo sin scroll.",
-                      style: TextStyle(fontSize: 12, color: Colors.grey),
-                    ),
-                  ),
-                TextField(
-                  controller: controller,
-                  minLines: isSocial ? 6 : 2,
-                  maxLines: isSocial ? 14 : 4,
-                  keyboardType: TextInputType.multiline,
-                  decoration: InputDecoration(
-                    labelText: isSocial ? "Escribe tu publicación" : "Texto",
-                    border: const OutlineInputBorder(),
-                    alignLabelWithHint: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancelar")),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white),
-            onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
-                _addContent(section, "text", controller.text.trim());
-              }
-              Navigator.pop(context);
-            },
-            child: const Text("Agregar"),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<String> _resolveFacebookShareUrl(String rawUrl) async {
     final normalized = _normalizeExternalUrl(rawUrl);
     final isShareLink = normalized.contains('facebook.com/share/') ||
@@ -1245,7 +965,8 @@ class _HomeScreenState extends State<HomeScreen> {
           ..followRedirects = false
           ..headers['User-Agent'] =
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-        final streamed = await client.send(req).timeout(const Duration(seconds: 8));
+        final streamed =
+            await client.send(req).timeout(const Duration(seconds: 8));
         final location = streamed.headers['location'];
         if (location != null && location.contains('facebook.com/')) {
           final cleanHost = location.replaceFirst(
@@ -1268,9 +989,7 @@ class _HomeScreenState extends State<HomeScreen> {
       } finally {
         client.close();
       }
-    } catch (_) {
-      // Si falla en móvil, api.php también lo resolverá en el servidor
-    }
+    } catch (_) {}
     return normalized;
   }
 
@@ -1282,15 +1001,328 @@ class _HomeScreenState extends State<HomeScreen> {
     return _normalizeYouTubeUrl(trimmed);
   }
 
-  void _addVideo({String section = 'videos'}) {
-    final bool isHero = section == 'hero';
+  Future<void> _openExternalUrl(String url) async {
+    final uri = Uri.parse(_normalizeExternalUrl(url));
+    if (await canLaunchUrl(uri)) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } else {
+      _showSnack('No se pudo abrir el enlace.', isError: true);
+    }
+  }
+
+  // Operaciones CRUD
+  Future<void> _addContent(String section, String type, String value,
+      {String? successMessage}) async {
+    try {
+      final response = await InemApiClient.addContent(widget.token, {
+        'section': section,
+        'content_type': type,
+        'content_value': value,
+      });
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data is Map && data['error'] != null) {
+          throw Exception(data['error']);
+        }
+        await _fetchContent(silent: true);
+        _showSnack(successMessage ?? 'Contenido guardado correctamente.');
+      } else {
+        throw Exception('Error HTTP ${response.statusCode}');
+      }
+    } catch (e) {
+      _showSnack('Error al guardar: $e', isError: true);
+    }
+  }
+
+  Future<void> _editContent(int id, String value,
+      {String? successMessage}) async {
+    try {
+      final response = await InemApiClient.editContent(widget.token, id, value);
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data is Map && data['error'] != null) {
+          throw Exception(data['error']);
+        }
+        await _fetchContent(silent: true);
+        _showSnack(successMessage ?? 'Cambios guardados correctamente.');
+      } else {
+        throw Exception('Error HTTP ${response.statusCode}');
+      }
+    } catch (e) {
+      _showSnack('Error al editar: $e', isError: true);
+    }
+  }
+
+  Future<void> _confirmAndDelete(int id, String label) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirmar eliminación'),
+        content: Text('¿Deseas eliminar $label de la página web?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      final response = await InemApiClient.deleteContent(widget.token, id);
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        if (data is Map && data['error'] != null) {
+          throw Exception(data['error']);
+        }
+        await _fetchContent(silent: true);
+        _showSnack('Eliminado correctamente.');
+      } else {
+        throw Exception('Error HTTP ${response.statusCode}');
+      }
+    } catch (e) {
+      _showSnack('Error al eliminar: $e', isError: true);
+    }
+  }
+
+  // Subida de archivos (imagen y video con compresión MP4)
+  Future<File> _prepareVideoForWeb(File originalFile) async {
+    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) {
+      return originalFile;
+    }
+    try {
+      if (mounted) {
+        setState(() => _uploadStatusText = 'Optimizando video a MP4 para la web...');
+      }
+      final info = await VideoCompress.compressVideo(
+        originalFile.path,
+        quality: VideoQuality.MediumQuality,
+        deleteOrigin: false,
+        includeAudio: true,
+      );
+      if (info != null && info.file != null && await info.file!.exists()) {
+        return info.file!;
+      }
+    } catch (_) {}
+    return originalFile;
+  }
+
+  Future<void> _pickAndUpload({
+    required bool isImage,
+    required ImageSource source,
+    required String section,
+    String? targetFolder,
+  }) async {
+    if (_isUploading) {
+      _showSnack('Espera a que termine la subida actual.');
+      return;
+    }
+
+    try {
+      final pickedFile = isImage
+          ? await _picker.pickImage(
+              source: source,
+              maxWidth: source == ImageSource.camera ? 1920 : null,
+              maxHeight: source == ImageSource.camera ? 1080 : null,
+              imageQuality: source == ImageSource.camera ? 85 : null,
+            )
+          : await _picker.pickVideo(
+              source: source,
+              maxDuration: const Duration(minutes: 20),
+            );
+
+      if (pickedFile == null) return;
+
+      setState(() {
+        _isUploading = true;
+        _uploadStatusText =
+            isImage ? 'Subiendo imagen...' : 'Preparando video...';
+      });
+
+      File file = File(pickedFile.path);
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      String fileName = section == 'aviso'
+          ? 'aviso_$ts.jpg'
+          : (pickedFile.name.isNotEmpty
+              ? pickedFile.name
+              : '${isImage ? "img" : "vid"}_$ts.${isImage ? "jpg" : "mp4"}');
+
+      if (!isImage) {
+        final prepared = await _prepareVideoForWeb(file);
+        if (prepared.path != file.path) {
+          file = prepared;
+          final base = fileName.contains('.')
+              ? fileName.substring(0, fileName.lastIndexOf('.'))
+              : fileName;
+          fileName = '$base.mp4';
+        }
+      }
+
+      final fileSize = await file.length();
+      final maxSize = isImage ? 10000000 : 200000000;
+      if (fileSize > maxSize) {
+        _showSnack(
+          '${isImage ? "Imagen" : "Video"} demasiado grande (${(fileSize / 1000000).toStringAsFixed(1)} MB). Máximo ${isImage ? "10 MB" : "200 MB"}.',
+          isError: true,
+        );
+        return;
+      }
+
+      if (mounted) {
+        setState(() => _uploadStatusText =
+            isImage ? 'Subiendo imagen...' : 'Subiendo video al servidor...');
+      }
+
+      await InemApiClient.uploadMultipart(
+        token: widget.token,
+        file: file,
+        section: section,
+        contentType: isImage ? 'image' : 'video',
+        fileName: fileName,
+        targetFolder: targetFolder,
+      );
+
+      await _fetchContent(silent: true);
+      _showSnack(
+        '${isImage ? "Imagen" : "Video"} publicado exitosamente.',
+      );
+    } catch (e) {
+      _showSnack('No se pudo subir el archivo. Intenta de nuevo.', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isUploading = false;
+          _uploadStatusText = '';
+        });
+      }
+    }
+  }
+
+  // Diálogos interactivos
+  void _showMediaPickerSheet({
+    required bool isImage,
+    required String section,
+    String? targetFolder,
+    required String title,
+  }) {
+    final bool hasCamera = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: kTextDark,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                isImage
+                    ? 'Cualquier formato de imagen (JPG, PNG, WEBP, HEIC) · Máx 10 MB'
+                    : 'Cualquier formato de video (se optimiza automáticamente a MP4) · Máx 200 MB',
+                style: const TextStyle(fontSize: 12.5, color: kTextMuted),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                tileColor: kSurfaceBg,
+                leading: CircleAvatar(
+                  backgroundColor: kInemGreen.withValues(alpha: 0.14),
+                  child: Icon(
+                    isImage
+                        ? Icons.photo_library_rounded
+                        : Icons.video_library_rounded,
+                    color: kInemGreen,
+                  ),
+                ),
+                title: const Text('Elegir desde Galería',
+                    style: TextStyle(fontWeight: FontWeight.w600)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickAndUpload(
+                    isImage: isImage,
+                    source: ImageSource.gallery,
+                    section: section,
+                    targetFolder: targetFolder,
+                  );
+                },
+              ),
+              if (hasCamera) ...[
+                const SizedBox(height: 10),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: kInemGold.withValues(alpha: 0.25),
+                    child: Icon(
+                      isImage
+                          ? Icons.camera_alt_rounded
+                          : Icons.videocam_rounded,
+                      color: kInemGreenDark,
+                    ),
+                  ),
+                  title: Text(
+                    isImage ? 'Tomar Foto con Cámara' : 'Grabar Video',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _pickAndUpload(
+                      isImage: isImage,
+                      source: ImageSource.camera,
+                      section: section,
+                      targetFolder: targetFolder,
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showAddVideoLinkDialog({required String section}) {
     final controller = TextEditingController();
+    final isHero = section == 'hero';
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: Text(isHero
-            ? "Agregar Video de YouTube o Facebook"
-            : "Agregar Video (YouTube / Facebook)"),
+            ? 'Video de YouTube o Facebook'
+            : 'Agregar Video (YouTube / Facebook)'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1298,57 +1330,155 @@ class _HomeScreenState extends State<HomeScreen> {
               controller: controller,
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
-                labelText: "URL de YouTube o Facebook",
-                hintText: "Ej: https://www.facebook.com/reel/...",
-                border: OutlineInputBorder(),
+                labelText: 'Enlace del video',
+                hintText: 'https://youtu.be/... o https://www.facebook.com/...',
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             const Text(
-              "Pega cualquier enlace de YouTube (video o Shorts) o video/Reel público de Facebook (incluso enlaces de Compartir).",
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-              textAlign: TextAlign.center,
+              'Acepta YouTube (normal y Shorts) y videos/Reels públicos de Facebook, incluidos enlaces de Compartir.',
+              style: TextStyle(fontSize: 12, color: kTextMuted),
             ),
           ],
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancelar")),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white),
             onPressed: () async {
               final raw = controller.text.trim();
               if (raw.isEmpty) return;
-              Navigator.pop(context);
-              final normalized = await _normalizeVideoUrl(raw);
-              await _addContent(section, "video", normalized);
+              Navigator.pop(ctx);
+              setState(() {
+                _isUploading = true;
+                _uploadStatusText = 'Procesando enlace de video...';
+              });
+              try {
+                final normalized = await _normalizeVideoUrl(raw);
+                await _addContent(
+                  section,
+                  'video',
+                  normalized,
+                  successMessage: isHero
+                      ? 'Video agregado a la portada principal.'
+                      : 'Video agregado correctamente.',
+                );
+              } finally {
+                if (mounted) {
+                  setState(() {
+                    _isUploading = false;
+                    _uploadStatusText = '';
+                  });
+                }
+              }
             },
-            child: const Text("Agregar"),
+            child: const Text('Publicar'),
           ),
         ],
       ),
     );
   }
 
-  String _normalizeExternalUrl(String rawUrl) {
-    final trimmed = rawUrl.trim();
-    if (trimmed.isEmpty) return '';
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      return trimmed;
-    }
-    return 'https://$trimmed';
+  void _showTextDialog({
+    required String section,
+    int? editId,
+    String initialValue = '',
+  }) {
+    final controller = TextEditingController(text: initialValue);
+    final isSocial = section == 'social';
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          editId != null
+              ? 'Editar ${isSocial ? "Publicación" : "Banner"}'
+              : (isSocial ? 'Nueva Publicación' : 'Nuevo Texto de Banner'),
+        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (isSocial)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 10),
+                    child: Text(
+                      'Puedes escribir todo el texto que quieras con párrafos; en la web crecerá hacia abajo sin scroll.',
+                      style: TextStyle(fontSize: 12, color: kTextMuted),
+                    ),
+                  ),
+                TextField(
+                  controller: controller,
+                  minLines: isSocial ? 6 : 2,
+                  maxLines: isSocial ? 14 : 4,
+                  keyboardType: TextInputType.multiline,
+                  decoration: InputDecoration(
+                    labelText: isSocial ? 'Contenido' : 'Texto del banner',
+                    alignLabelWithHint: true,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              final text = controller.text.trim();
+              if (text.isEmpty) return;
+              Navigator.pop(ctx);
+              if (editId != null) {
+                _editContent(editId, text);
+              } else {
+                _addContent(section, 'text', text);
+              }
+            },
+            child: Text(editId != null ? 'Guardar' : 'Publicar'),
+          ),
+        ],
+      ),
+    );
   }
 
-  Map<String, dynamic>? _getSocialLinkItem(String section) {
-    final matches = _content
-        .where((item) =>
-            item["content_type"] == "link" && item["section"] == section)
-        .toList();
-    if (matches.isEmpty) return null;
-    return Map<String, dynamic>.from(matches.last);
+  void _showEditVideoUrlDialog(int id, String currentUrl) {
+    final controller = TextEditingController(text: currentUrl);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Editar enlace de video'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(
+            labelText: 'URL de YouTube o Facebook',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final raw = controller.text.trim();
+              if (raw.isEmpty) return;
+              Navigator.pop(ctx);
+              final normalized = await _normalizeVideoUrl(raw);
+              await _editContent(id, normalized);
+            },
+            child: const Text('Guardar'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showSocialLinkDialog({
@@ -1358,14 +1488,14 @@ class _HomeScreenState extends State<HomeScreen> {
     Map<String, dynamic>? existingItem,
   }) {
     final controller = TextEditingController(
-      text: existingItem != null ? existingItem["content_value"].toString() : '',
+      text: existingItem != null ? existingItem['content_value'].toString() : '',
     );
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: Text(existingItem != null
-            ? "Cambiar enlace de $networkName"
-            : "Agregar enlace de $networkName"),
+            ? 'Cambiar enlace de $networkName'
+            : 'Agregar enlace de $networkName'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1373,64 +1503,151 @@ class _HomeScreenState extends State<HomeScreen> {
               controller: controller,
               keyboardType: TextInputType.url,
               decoration: InputDecoration(
-                labelText: "URL de $networkName",
+                labelText: 'URL de $networkName',
                 hintText: hintUrl,
-                border: const OutlineInputBorder(),
               ),
             ),
             const SizedBox(height: 8),
             const Text(
-              "Este enlace se actualizará automáticamente en el botón de la página web.",
-              style: TextStyle(fontSize: 12, color: Colors.grey),
+              'El botón de la web se actualizará automáticamente con este enlace.',
+              style: TextStyle(fontSize: 12, color: kTextMuted),
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text("Cancelar"),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
           ),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF008000),
-              foregroundColor: Colors.white,
-            ),
             onPressed: () {
-              final normalized = _normalizeExternalUrl(controller.text);
-              if (normalized.isEmpty) return;
+              final url = _normalizeExternalUrl(controller.text);
+              if (url.isEmpty) return;
+              Navigator.pop(ctx);
               if (existingItem != null) {
                 _editContent(
-                  int.parse(existingItem["id"].toString()),
-                  section,
-                  "link",
-                  normalized,
+                  int.parse(existingItem['id'].toString()),
+                  url,
+                  successMessage: 'Enlace de $networkName actualizado.',
                 );
               } else {
-                _addContent(section, "link", normalized);
+                _addContent(
+                  section,
+                  'link',
+                  url,
+                  successMessage: 'Enlace de $networkName guardado.',
+                );
               }
-              Navigator.pop(context);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                    content:
-                        Text("Enlace de $networkName guardado correctamente")),
-              );
             },
-            child: const Text("Guardar"),
+            child: const Text('Guardar'),
           ),
         ],
       ),
     );
   }
 
-  Future<void> _launchYouTubeUrl(String url) async {
-    final uri = Uri.parse(_normalizeExternalUrl(url));
-    if (await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } else {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text("No se pudo abrir: $url")));
-    }
+  void _showFullImage(String url) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(16),
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              child: Center(
+                child: Image.network(url, fit: BoxFit.contain),
+              ),
+            ),
+            Positioned(
+              top: 8,
+              right: 8,
+              child: IconButton.filled(
+                style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                icon: const Icon(Icons.close, color: Colors.white),
+                onPressed: () => Navigator.pop(ctx),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showChangePasswordDialog() {
+    final userCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final newPassCtrl = TextEditingController();
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Cambiar Contraseña'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: userCtrl,
+              decoration: const InputDecoration(labelText: 'Usuario actual'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: passCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Contraseña actual'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: newPassCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Nueva contraseña'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              if (userCtrl.text.isEmpty ||
+                  passCtrl.text.isEmpty ||
+                  newPassCtrl.text.isEmpty) {
+                _showSnack('Completa todos los campos.', isError: true);
+                return;
+              }
+              try {
+                final response = await InemApiClient.changeCredentials(
+                  widget.token,
+                  {
+                    'current_username': userCtrl.text.trim(),
+                    'current_password': passCtrl.text,
+                    'new_password': newPassCtrl.text,
+                  },
+                );
+                if (response.statusCode == 200) {
+                  final data = jsonDecode(response.body);
+                  if (data['success'] == true) {
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    _showSnack('Contraseña actualizada correctamente.');
+                  } else {
+                    _showSnack(data['error']?.toString() ?? 'Error al cambiar.',
+                        isError: true);
+                  }
+                } else {
+                  _showSnack('Error del servidor.', isError: true);
+                }
+              } catch (_) {
+                _showSnack('No se pudo conectar con el servidor.',
+                    isError: true);
+              }
+            },
+            child: const Text('Cambiar'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _logout() async {
@@ -1438,1001 +1655,1195 @@ class _HomeScreenState extends State<HomeScreen> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('cached_username');
       await prefs.remove('cached_password');
-    } catch (e) {
-      // Ignorar
-    }
+    } catch (_) {}
+    if (!mounted) return;
     Navigator.pushReplacement(
-        context, MaterialPageRoute(builder: (context) => const LoginScreen()));
-  }
-
-  void _showConfigDialog() {
-    final userCtrl = TextEditingController();
-    final passCtrl = TextEditingController();
-    final newPassCtrl = TextEditingController();
-
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text("Cambiar Contraseña"),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-                controller: userCtrl,
-                decoration: const InputDecoration(labelText: "Usuario actual")),
-            TextField(
-                controller: passCtrl,
-                obscureText: true,
-                decoration:
-                    const InputDecoration(labelText: "Contraseña actual")),
-            const Divider(),
-            TextField(
-                controller: newPassCtrl,
-                obscureText: true,
-                decoration:
-                    const InputDecoration(labelText: "Nueva contraseña")),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancelar")),
-          ElevatedButton(
-            onPressed: () async {
-              if (userCtrl.text.isEmpty ||
-                  passCtrl.text.isEmpty ||
-                  newPassCtrl.text.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text("Completa todos los campos")));
-                return;
-              }
-              try {
-                final response = await http
-                    .post(
-                      Uri.parse(
-                          "https://inem-proxy-api.onrender.com/api/change_credentials.php"),
-                      headers: {
-                        "Content-Type": "application/json",
-                        "Authorization": widget.token,
-                      },
-                      body: jsonEncode({
-                        "current_username": userCtrl.text,
-                        "current_password": passCtrl.text,
-                        "new_password": newPassCtrl.text,
-                      }),
-                    )
-                    .timeout(const Duration(seconds: 20));
-
-                if (response.statusCode == 200) {
-                  final data = jsonDecode(response.body);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                        content: Text(data["success"] == true
-                            ? "Contraseña cambiada"
-                            : data["error"] ?? "Error")),
-                  );
-                  if (data["success"] == true) Navigator.pop(context);
-                } else {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text("Error del servidor")));
-                }
-              } catch (e) {
-                ScaffoldMessenger.of(context)
-                    .showSnackBar(SnackBar(content: Text("Error: $e")));
-              }
-            },
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000)),
-            child: const Text("Cambiar", style: TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
+      context,
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
     );
   }
 
+  // ============================================================================
+  // UI PRINCIPAL
+  // ============================================================================
   @override
   Widget build(BuildContext context) {
-    final bool isMobile = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
-
     return Scaffold(
       appBar: AppBar(
-        title: const Text("Administración INEM Soledad"),
-        backgroundColor: const Color(0xFF008000),
+        leadingWidth: 52,
+        leading: Padding(
+          padding: const EdgeInsets.only(left: 12, top: 8, bottom: 8),
+          child: Container(
+            padding: const EdgeInsets.all(2),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              shape: BoxShape.circle,
+            ),
+            child: ClipOval(
+              child: Image.asset(
+                'assets/logo_inem.png',
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) =>
+                    const Icon(Icons.school, color: kInemGreen, size: 20),
+              ),
+            ),
+          ),
+        ),
+        title: const Text('Colegio INEM Soledad'),
         actions: [
-          if (!isMobile) ...[
-            IconButton(
-              onPressed: _showConfigDialog,
-              icon: const Icon(Icons.settings, color: Colors.white),
-              tooltip: "Configuración",
-            ),
-            TextButton(
-              onPressed: _logout,
-              child: const Text("Cerrar sesión",
-                  style: TextStyle(color: Colors.white)),
-            ),
-          ],
-          if (isMobile)
-            IconButton(
-              onPressed: () => Scaffold.of(context).openDrawer(),
-              icon: const Icon(Icons.menu, color: Colors.white),
-            ),
-        ],
-      ),
-      drawer: isMobile ? _buildMobileDrawer() : null,
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : _errorMessage != null
-              ? Center(child: Text(_errorMessage!))
-              : SingleChildScrollView(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16.0),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (_isUploadingMedia || _isUploadingHero)
-                          Card(
-                            color: Colors.green[50],
-                            margin: const EdgeInsets.only(bottom: 16),
-                            child: Padding(
-                              padding: const EdgeInsets.all(14.0),
-                              child: Row(
-                                children: [
-                                  const SizedBox(
-                                    width: 22,
-                                    height: 22,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2.5,
-                                        color: Color(0xFF008000)),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Text(
-                                      _uploadStatusText.isNotEmpty
-                                          ? _uploadStatusText
-                                          : "Subiendo archivo...",
-                                      style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                          color: Color(0xFF008000)),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        _buildHeroSection(),
-                        const SizedBox(height: 30),
-                        _buildAvisosSection(),
-                        const SizedBox(height: 30),
-                        _buildTextSection(),
-                        const SizedBox(height: 30),
-                        _buildSocialLinksSection(),
-                        const SizedBox(height: 30),
-                        _buildGallerySection(),
-                        const SizedBox(height: 30),
-                        _buildVideosSection(),
-                      ],
-                    ),
-                  ),
-                ),
-    );
-  }
-
-  Widget _buildMobileDrawer() {
-    return Drawer(
-      child: ListView(
-        padding: EdgeInsets.zero,
-        children: [
-          DrawerHeader(
-            decoration: const BoxDecoration(color: Color(0xFF008000)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  "INEM Soledad",
-                  style: TextStyle(
+          IconButton(
+            tooltip: 'Actualizar datos',
+            onPressed: _isRefreshing ? null : () => _fetchContent(silent: false),
+            icon: _isRefreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
                       color: Colors.white,
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  "Administración",
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.8), fontSize: 16),
-                ),
-              ],
-            ),
+                    ),
+                  )
+                : const Icon(Icons.refresh_rounded),
           ),
-          ListTile(
-            leading: const Icon(Icons.settings, color: Color(0xFF008000)),
-            title: const Text("Configuración"),
-            onTap: () {
-              Navigator.pop(context);
-              _showConfigDialog();
+          PopupMenuButton<String>(
+            tooltip: 'Opciones',
+            icon: const Icon(Icons.more_vert_rounded),
+            onSelected: (value) {
+              if (value == 'password') {
+                _showChangePasswordDialog();
+              } else if (value == 'web') {
+                _openExternalUrl('https://www.inemsoledad.com.co');
+              } else if (value == 'logout') {
+                _logout();
+              }
             },
-          ),
-          ListTile(
-            leading: const Icon(Icons.logout, color: Colors.red),
-            title: const Text("Cerrar Sesión"),
-            onTap: _logout,
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'web',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.language_rounded, color: kInemGreen),
+                  title: Text('Ver página web'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'password',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.lock_reset_rounded, color: kInemGreen),
+                  title: Text('Cambiar contraseña'),
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'logout',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.logout_rounded, color: Colors.red),
+                  title: Text('Cerrar sesión',
+                      style: TextStyle(color: Colors.red)),
+                ),
+              ),
+            ],
           ),
         ],
       ),
-    );
-  }
-
-  Widget _buildHeroSection() {
-    final heroItems = _getHeroContent();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Portada Principal (Banner Superior)",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 6),
-        const Text(
-          "Cambia la portada principal de la web por un link de YouTube o Facebook (video/Reel público), un video local o imágenes.",
-          style: TextStyle(color: Colors.grey, fontSize: 13),
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            ElevatedButton.icon(
-              onPressed: _isUploadingHero
-                  ? null
-                  : () => _addVideo(section: 'hero'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFC62828),
-                foregroundColor: Colors.white,
-              ),
-              icon: const Icon(Icons.play_circle_fill, size: 18),
-              label: const Text("YouTube / Facebook"),
-            ),
-            ElevatedButton.icon(
-              onPressed: _isUploadingHero
-                  ? null
-                  : () => _showVideoUploadDialog(section: 'hero'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white,
-              ),
-              icon: const Icon(Icons.video_library, size: 18),
-              label: const Text("Subir Video"),
-            ),
-            ElevatedButton.icon(
-              onPressed: _isUploadingHero
-                  ? null
-                  : () => _showImageUploadDialog(section: 'hero'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white,
-              ),
-              icon: const Icon(Icons.add_photo_alternate, size: 18),
-              label: const Text("Subir Imagen"),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        if (heroItems.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16.0),
+      body: Column(
+        children: [
+          if (_isUploading)
+            Container(
+              width: double.infinity,
+              color: kInemGreenDark,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               child: Row(
                 children: [
-                  Icon(Icons.web_asset, size: 36, color: Colors.grey),
-                  SizedBox(width: 12),
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: kInemGold,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      "Sin portada personalizada. Actualmente se muestran imágenes de la galería como respaldo.",
-                      style: TextStyle(fontSize: 13, color: Colors.grey),
+                      _uploadStatusText.isNotEmpty
+                          ? _uploadStatusText
+                          : 'Subiendo archivo...',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-          )
-        else
-          Column(
-            children: heroItems.map((item) {
-              final value = item["content_value"].toString();
-              final isVideo = item["content_type"] == "video";
-              final isYouTube = value.contains("youtube.com") ||
-                  value.contains("youtu.be");
-              final isFacebook = value.contains("facebook.com") ||
-                  value.contains("fb.watch");
-
-              return Card(
-                elevation: 4,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10)),
-                color: const Color(0xFFFFC107).withValues(alpha: 0.2),
-                child: Padding(
-                  padding: const EdgeInsets.all(14.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            isFacebook
-                                ? Icons.facebook
-                                : isYouTube
-                                    ? Icons.ondemand_video
-                                    : isVideo
-                                        ? Icons.videocam
-                                        : Icons.image,
-                            color: isFacebook
-                                ? const Color(0xFF1877F2)
-                                : const Color(0xFF008000),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              isFacebook
-                                  ? "Portada Facebook (ID: ${item["id"]})"
-                                  : isYouTube
-                                      ? "Portada YouTube (ID: ${item["id"]})"
-                                      : isVideo
-                                          ? "Video de Portada (ID: ${item["id"]})"
-                                          : "Imagen de Portada (ID: ${item["id"]})",
-                              style: const TextStyle(
-                                  fontSize: 16, fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      if (!isVideo)
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Image.network(
-                            "https://www.inemsoledad.com.co/$value",
-                            height: 160,
-                            width: double.infinity,
-                            fit: BoxFit.cover,
-                            errorBuilder: (context, error, stackTrace) =>
-                                const SizedBox(
-                              height: 100,
-                              child: Center(
-                                  child: Text("Error al cargar vista previa")),
-                            ),
-                          ),
-                        )
-                      else if (isYouTube || isFacebook)
-                        GestureDetector(
-                          onTap: () => _launchYouTubeUrl(value),
-                          child: Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: isFacebook
-                                  ? Colors.blue[50]
-                                  : Colors.red[50],
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                  color: isFacebook
-                                      ? Colors.blue[200]!
-                                      : Colors.red[200]!),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  isFacebook
-                                      ? Icons.facebook
-                                      : Icons.play_arrow,
-                                  color: isFacebook
-                                      ? const Color(0xFF1877F2)
-                                      : Colors.red,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    value,
-                                    style: TextStyle(
-                                      color: isFacebook
-                                          ? const Color(0xFF1877F2)
-                                          : Colors.red,
-                                      decoration: TextDecoration.underline,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      else
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Colors.black87,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            children: [
-                              const Icon(Icons.movie, color: Colors.white),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  value,
-                                  style: const TextStyle(
-                                      color: Colors.white, fontSize: 13),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          if (isYouTube || isFacebook)
-                            IconButton(
-                              onPressed: () => _showEditContentDialog(
-                                  int.parse(item["id"].toString()),
-                                  "hero",
-                                  "video",
-                                  value),
-                              icon: const Icon(Icons.edit,
-                                  color: Color(0xFF008000)),
-                              tooltip: "Editar enlace",
-                            ),
-                          IconButton(
-                            onPressed: () => _deleteContent(
-                                int.parse(item["id"].toString())),
-                            icon: const Icon(Icons.delete, color: Colors.red),
-                            tooltip: "Eliminar de portada",
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            }).toList(),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildAvisosSection() {
-    final avisos = _getSectionContent("image")
-        .where((item) => item["section"] == "aviso")
-        .toList();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Imágenes de Aviso",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 10),
-        const Text(
-          "Estas imágenes aparecerán automáticamente al inicio de la página web",
-          style: TextStyle(color: Colors.grey, fontSize: 14),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text("Gestión de avisos iniciales"),
-            ElevatedButton(
-              onPressed: _isUploadingAviso ? null : _uploadAvisoImage,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white,
-              ),
-              child: _isUploadingAviso
-                  ? const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            valueColor:
-                                AlwaysStoppedAnimation<Color>(Colors.white),
-                          ),
-                        ),
-                        SizedBox(width: 8),
-                        Text("Subiendo..."),
-                      ],
-                    )
-                  : const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.add_photo_alternate),
-                        SizedBox(width: 5),
-                        Text("Agregar Aviso"),
-                      ],
-                    ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        if (avisos.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16.0),
-              child: Column(
-                children: [
-                  Icon(Icons.photo_library, size: 50, color: Colors.grey),
-                  SizedBox(height: 10),
-                  Text("No hay imágenes de aviso disponibles"),
-                  Text("Agrega imágenes que aparecerán al abrir la web",
-                      style: TextStyle(fontSize: 12, color: Colors.grey)),
-                ],
-              ),
-            ),
-          )
-        else
-          Column(
-            children: avisos
-                .map((item) => Card(
-                      elevation: 5,
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10)),
-                      color: const Color(0xFFFFC107).withValues(alpha: 0.2),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16.0),
-                        child: Column(
-                          children: [
-                            Text("Aviso ID: ${item["id"]}",
-                                style: const TextStyle(
-                                    fontSize: 18, fontWeight: FontWeight.bold)),
-                            const SizedBox(height: 10),
-                            Container(
-                              height: 200,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(8),
-                                color: Colors.grey[100],
-                              ),
-                              child: Image.network(
-                                "https://www.inemsoledad.com.co/${item["content_value"]}",
-                                height: 150,
-                                fit: BoxFit.contain,
-                                errorBuilder: (context, error, stackTrace) =>
-                                    const Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Icon(Icons.error,
-                                        color: Colors.red, size: 40),
-                                    SizedBox(height: 10),
-                                    Text("Error al cargar imagen"),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              item["content_value"],
-                              style: const TextStyle(
-                                  fontSize: 12, color: Colors.grey),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 10),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                IconButton(
-                                  onPressed: () =>
-                                      _deleteContent(int.parse(item["id"])),
-                                  icon: const Icon(Icons.delete,
-                                      color: Colors.red),
-                                  tooltip: "Eliminar aviso",
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ))
-                .toList(),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildTextSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Sección Actual: Banner y Redes Sociales",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 10),
-        ..._getSectionContent("text").map((item) => Card(
-              elevation: 5,
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10)),
-              color: const Color(0xFFFFC107).withOpacity(0.2),
+          if (_isOfflineMode)
+            Material(
+              color: Colors.amber.shade100,
               child: Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Column(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                child: Row(
                   children: [
-                    Text("${item["section"].toUpperCase()} - ID: ${item["id"]}",
-                        style: const TextStyle(
-                            fontSize: 18, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 10),
-                    Text(item["content_value"],
-                        style: const TextStyle(fontSize: 16)),
-                    const SizedBox(height: 10),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        IconButton(
-                          onPressed: () => _showEditContentDialog(
-                              int.parse(item["id"]),
-                              item["section"],
-                              "text",
-                              item["content_value"]),
-                          icon:
-                              const Icon(Icons.edit, color: Color(0xFF008000)),
+                    Icon(Icons.cloud_off_rounded,
+                        size: 18, color: Colors.amber.shade900),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Conexión inestable · Mostrando copia guardada',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.amber.shade900,
                         ),
-                        IconButton(
-                          onPressed: () =>
-                              _deleteContent(int.parse(item["id"])),
-                          icon: const Icon(Icons.delete, color: Colors.red),
-                        ),
-                      ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => _fetchContent(silent: false),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      child: const Text('Reintentar'),
                     ),
                   ],
                 ),
               ),
-            )),
-        const SizedBox(height: 20),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            ElevatedButton(
-                onPressed: () => _addText("banner"),
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF008000),
-                    foregroundColor: Colors.white),
-                child: const Text("Agregar Banner")),
-            ElevatedButton(
-                onPressed: () => _addText("social"),
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF008000),
-                    foregroundColor: Colors.white),
-                child: const Text("Agregar Social")),
-          ],
-        ),
-      ],
+            ),
+          Expanded(child: _buildBody()),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedTab,
+        backgroundColor: Colors.white,
+        indicatorColor: kInemGreen.withValues(alpha: 0.14),
+        onDestinationSelected: (idx) => setState(() => _selectedTab = idx),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.view_carousel_outlined),
+            selectedIcon: Icon(Icons.view_carousel_rounded, color: kInemGreen),
+            label: 'Portada',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.campaign_outlined),
+            selectedIcon: Icon(Icons.campaign_rounded, color: kInemGreen),
+            label: 'Avisos',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.article_outlined),
+            selectedIcon: Icon(Icons.article_rounded, color: kInemGreen),
+            label: 'Textos',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.photo_library_outlined),
+            selectedIcon: Icon(Icons.photo_library_rounded, color: kInemGreen),
+            label: 'Galería',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.video_library_outlined),
+            selectedIcon: Icon(Icons.video_library_rounded, color: kInemGreen),
+            label: 'Videos',
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _buildSocialLinksSection() {
-    final networks = [
-      {
-        "section": "social_facebook",
-        "name": "Facebook",
-        "hint": "https://www.facebook.com/tu_colegio",
-        "icon": Icons.facebook,
-        "color": const Color(0xFF1877F2),
-      },
-      {
-        "section": "social_instagram",
-        "name": "Instagram",
-        "hint": "https://www.instagram.com/tu_colegio",
-        "icon": Icons.camera_alt,
-        "color": const Color(0xFFE1306C),
-      },
-      {
-        "section": "social_youtube",
-        "name": "YouTube",
-        "hint": "https://www.youtube.com/@tu_colegio",
-        "icon": Icons.play_circle_fill,
-        "color": const Color(0xFFFF0000),
-      },
-      {
-        "section": "social_x",
-        "name": "X (Twitter)",
-        "hint": "https://x.com/tu_colegio",
-        "icon": Icons.alternate_email,
-        "color": const Color(0xFF111827),
-      },
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Enlaces de Redes Sociales",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 6),
-        const Text(
-          "Configura o cambia los links de Facebook, Instagram, YouTube y X que aparecen en los botones de la web.",
-          style: TextStyle(color: Colors.grey, fontSize: 13),
+  Widget _buildBody() {
+    if (_isInitialLoading) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(color: kInemGreen),
+            SizedBox(height: 14),
+            Text('Cargando módulos del colegio...',
+                style: TextStyle(color: kTextMuted)),
+          ],
         ),
-        const SizedBox(height: 12),
-        ...networks.map((net) {
-          final section = net["section"] as String;
-          final name = net["name"] as String;
-          final hint = net["hint"] as String;
-          final icon = net["icon"] as IconData;
-          final color = net["color"] as Color;
-          final existing = _getSocialLinkItem(section);
-          final currentUrl = existing?["content_value"]?.toString() ?? '';
+      );
+    }
 
-          return Card(
-            elevation: 3,
-            margin: const EdgeInsets.only(bottom: 10),
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            child: ListTile(
-              leading: CircleAvatar(
-                backgroundColor: color.withValues(alpha: 0.14),
-                child: Icon(icon, color: color),
-              ),
-              title: Text(name,
-                  style: const TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text(
-                currentUrl.isNotEmpty
-                    ? currentUrl
-                    : "Sin enlace configurado (toca editar)",
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: currentUrl.isNotEmpty ? Colors.black87 : Colors.grey,
-                ),
-              ),
-              trailing: Row(
+    if (_blockingError != null && _content.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (currentUrl.isNotEmpty)
-                    IconButton(
-                      icon: const Icon(Icons.open_in_new,
-                          color: Colors.blue, size: 20),
-                      tooltip: "Probar enlace",
-                      onPressed: () => _launchYouTubeUrl(currentUrl),
-                    ),
-                  IconButton(
-                    icon: Icon(
-                      existing != null ? Icons.edit : Icons.add_link,
-                      color: const Color(0xFF008000),
-                    ),
-                    tooltip: existing != null
-                        ? "Cambiar enlace de $name"
-                        : "Agregar enlace de $name",
-                    onPressed: () => _showSocialLinkDialog(
-                      section: section,
-                      networkName: name,
-                      hintUrl: hint,
-                      existingItem: existing,
+                  Icon(Icons.wifi_off_rounded,
+                      size: 54, color: Colors.orange.shade700),
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Sin conexión por el momento',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      color: kTextDark,
                     ),
                   ),
-                  if (existing != null)
-                    IconButton(
-                      icon:
-                          const Icon(Icons.delete, color: Colors.red, size: 20),
-                      tooltip: "Eliminar enlace",
-                      onPressed: () =>
-                          _deleteContent(int.parse(existing["id"].toString())),
-                    ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _blockingError!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: kTextMuted, fontSize: 13.5),
+                  ),
+                  const SizedBox(height: 20),
+                  ElevatedButton.icon(
+                    onPressed: () => _fetchContent(silent: false),
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('Reintentar conexión'),
+                  ),
                 ],
               ),
             ),
-          );
-        }),
+          ),
+        ),
+      );
+    }
+
+    final tabWidgets = [
+      _buildHeroTab(),
+      _buildAvisosTab(),
+      _buildTextsAndSocialTab(),
+      _buildGalleryTab(),
+      _buildVideosTab(),
+    ];
+
+    return RefreshIndicator(
+      color: kInemGreen,
+      onRefresh: () => _fetchContent(silent: false),
+      child: tabWidgets[_selectedTab],
+    );
+  }
+
+  // ============================================================================
+  // TAB 1: PORTADA PRINCIPAL + RESUMEN
+  // ============================================================================
+  Widget _buildHeroTab() {
+    final heroItems = _getHeroItems();
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
+      children: [
+        // Tarjetas de resumen rápido
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _statPill('Portada', heroItems.length, Icons.view_carousel_rounded,
+                  kInemGreen, () => setState(() => _selectedTab = 0)),
+              _statPill('Avisos', _getAvisoItems().length,
+                  Icons.campaign_rounded, Colors.orange.shade700,
+                  () => setState(() => _selectedTab = 1)),
+              _statPill('Textos', _getTextItems().length, Icons.article_rounded,
+                  Colors.teal.shade700, () => setState(() => _selectedTab = 2)),
+              _statPill('Galería', _getGalleryItems().length,
+                  Icons.photo_library_rounded, Colors.indigo.shade600,
+                  () => setState(() => _selectedTab = 3)),
+              _statPill('Videos', _getVideoItems().length,
+                  Icons.video_library_rounded, Colors.red.shade700,
+                  () => setState(() => _selectedTab = 4)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+        _sectionHeader(
+          title: 'Portada Principal',
+          subtitle:
+              'Cambia el banner superior de la web por un video de YouTube o Facebook, un video local o imágenes.',
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isUploading
+                    ? null
+                    : () => _showAddVideoLinkDialog(section: 'hero'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFC62828),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.link_rounded, size: 18),
+                label: const Text('YouTube / FB',
+                    overflow: TextOverflow.ellipsis),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isUploading
+                    ? null
+                    : () => _showMediaPickerSheet(
+                          isImage: false,
+                          section: 'hero',
+                          title: 'Subir Video a Portada',
+                        ),
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.videocam_rounded, size: 18),
+                label: const Text('Video'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isUploading
+                    ? null
+                    : () => _showMediaPickerSheet(
+                          isImage: true,
+                          section: 'hero',
+                          title: 'Subir Imagen a Portada',
+                        ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: kInemGreenDark,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                icon: const Icon(Icons.image_rounded, size: 18),
+                label: const Text('Imagen'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (heroItems.isEmpty)
+          _emptyStateCard(
+            icon: Icons.web_asset_rounded,
+            title: 'Portada automática activa',
+            subtitle:
+                'Aún no has fijado un video o imagen aquí. La web muestra imágenes de la galería como respaldo.',
+          )
+        else
+          ...heroItems.map(_buildHeroItemCard),
       ],
     );
   }
 
-  Widget _buildGallerySection() {
-    final galleryImages = _getSectionContent("image")
-        .where((item) => item["section"] == "gallery")
-        .toList();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text("Galería de Imágenes",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 10),
-        const Text(
-          "Límite: 10MB | Formatos: JPG, PNG, GIF, WEBP, etc.",
-          style: TextStyle(fontSize: 12, color: Colors.grey),
+  Widget _statPill(String label, int count, IconData icon, Color color,
+      VoidCallback onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.black.withValues(alpha: 0.06)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircleAvatar(
+                radius: 15,
+                backgroundColor: color.withValues(alpha: 0.14),
+                child: Icon(icon, size: 16, color: color),
+              ),
+              const SizedBox(width: 9),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '$count',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: kTextDark,
+                      height: 1.1,
+                    ),
+                  ),
+                  Text(
+                    label,
+                    style: const TextStyle(fontSize: 11.5, color: kTextMuted),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 10),
-        if (galleryImages.isEmpty)
-          const Card(
-              child: Padding(
-                  padding: EdgeInsets.all(16.0),
-                  child: Column(
+      ),
+    );
+  }
+
+  Widget _buildHeroItemCard(dynamic item) {
+    final id = int.parse(item['id'].toString());
+    final value = item['content_value'].toString();
+    final isVideo = item['content_type'] == 'video';
+    final isYouTube =
+        value.contains('youtube.com') || value.contains('youtu.be');
+    final isFacebook =
+        value.contains('facebook.com') || value.contains('fb.watch');
+    final fullUrl = value.startsWith('http')
+        ? value
+        : 'https://www.inemsoledad.com.co/$value';
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                _badgeChip(
+                  isFacebook
+                      ? 'Facebook'
+                      : isYouTube
+                          ? 'YouTube'
+                          : isVideo
+                              ? 'Video Local'
+                              : 'Imagen Portada',
+                  isFacebook
+                      ? const Color(0xFF1877F2)
+                      : isYouTube
+                          ? Colors.red.shade700
+                          : kInemGreen,
+                ),
+                const Spacer(),
+                if (isYouTube || isFacebook)
+                  IconButton(
+                    icon: const Icon(Icons.edit_outlined, color: kInemGreen),
+                    tooltip: 'Editar enlace',
+                    onPressed: () => _showEditVideoUrlDialog(id, value),
+                  ),
+                IconButton(
+                  icon: Icon(Icons.delete_outline_rounded,
+                      color: Colors.red.shade600),
+                  tooltip: 'Eliminar',
+                  onPressed: () =>
+                      _confirmAndDelete(id, 'este elemento de portada'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (!isVideo)
+              GestureDetector(
+                onTap: () => _showFullImage(fullUrl),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.network(
+                    fullUrl,
+                    height: 185,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      height: 120,
+                      color: kSurfaceBg,
+                      alignment: Alignment.center,
+                      child: const Text('Vista previa no disponible'),
+                    ),
+                  ),
+                ),
+              )
+            else if (isYouTube || isFacebook)
+              InkWell(
+                onTap: () => _openExternalUrl(value),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: isFacebook
+                        ? const Color(0xFF1877F2).withValues(alpha: 0.08)
+                        : Colors.red.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
                     children: [
-                      Icon(Icons.photo_library, size: 50, color: Colors.grey),
-                      SizedBox(height: 10),
-                      Text("No hay imágenes disponibles"),
-                    ],
-                  )))
-        else
-          SizedBox(
-            height: 200,
-            child: PageView.builder(
-              controller: _pageController,
-              itemCount: galleryImages.length,
-              itemBuilder: (context, index) {
-                final item = galleryImages[index];
-                return Card(
-                  elevation: 5,
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10)),
-                  color: const Color(0xFFFFC107).withValues(alpha: 0.2),
-                  child: Padding(
-                    padding: const EdgeInsets.all(8.0),
-                    child: Column(
-                      children: [
-                        Expanded(
-                          child: Image.network(
-                            "https://www.inemsoledad.com.co/${item["content_value"]}",
-                            fit: BoxFit.cover,
-                            errorBuilder: (context, error, stackTrace) =>
-                                const Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(Icons.error, color: Colors.red, size: 40),
-                                SizedBox(height: 5),
-                                Text("Error al cargar",
-                                    style: TextStyle(fontSize: 12)),
-                              ],
-                            ),
+                      Icon(
+                        isFacebook
+                            ? Icons.facebook_rounded
+                            : Icons.play_circle_fill_rounded,
+                        color: isFacebook
+                            ? const Color(0xFF1877F2)
+                            : Colors.red.shade700,
+                        size: 28,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          value,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: isFacebook
+                                ? const Color(0xFF1877F2)
+                                : Colors.red.shade800,
                           ),
                         ),
-                        const SizedBox(height: 10),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            IconButton(
-                                onPressed: () =>
-                                    _deleteContent(int.parse(item["id"])),
-                                icon: const Icon(Icons.delete,
-                                    color: Colors.red)),
-                          ],
+                      ),
+                      const Icon(Icons.open_in_new_rounded,
+                          size: 18, color: kTextMuted),
+                    ],
+                  ),
+                ),
+              )
+            else
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF131B23),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.movie_rounded,
+                        color: kInemGold, size: 28),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        value,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ============================================================================
+  // TAB 2: AVISOS INICIALES
+  // ============================================================================
+  Widget _buildAvisosTab() {
+    final avisos = _getAvisoItems();
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
+      children: [
+        _sectionHeader(
+          title: 'Avisos Iniciales',
+          subtitle:
+              'Imágenes emergentes que ven los visitantes al abrir la página web.',
+          trailing: ElevatedButton.icon(
+            onPressed: _isUploading
+                ? null
+                : () => _showMediaPickerSheet(
+                      isImage: true,
+                      section: 'aviso',
+                      targetFolder: 'aviso',
+                      title: 'Agregar Aviso Inicial',
+                    ),
+            icon: const Icon(Icons.add_photo_alternate_rounded, size: 18),
+            label: const Text('Nuevo'),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (avisos.isEmpty)
+          _emptyStateCard(
+            icon: Icons.campaign_outlined,
+            title: 'No hay avisos activos',
+            subtitle: 'Toca "Nuevo" para publicar un aviso emergente.',
+          )
+        else
+          ...avisos.map((item) {
+            final id = int.parse(item['id'].toString());
+            final imgUrl =
+                'https://www.inemsoledad.com.co/${item['content_value']}';
+            return Card(
+              margin: const EdgeInsets.only(bottom: 14),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                children: [
+                  GestureDetector(
+                    onTap: () => _showFullImage(imgUrl),
+                    child: Image.network(
+                      imgUrl,
+                      height: 220,
+                      width: double.infinity,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Container(
+                        height: 140,
+                        color: kSurfaceBg,
+                        alignment: Alignment.center,
+                        child: const Text('Error al cargar aviso'),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    child: Row(
+                      children: [
+                        _badgeChip('Aviso #$id', Colors.orange.shade800),
+                        const Spacer(),
+                        TextButton.icon(
+                          onPressed: () => _confirmAndDelete(id, 'este aviso'),
+                          icon: Icon(Icons.delete_outline_rounded,
+                              color: Colors.red.shade600, size: 19),
+                          label: Text('Eliminar',
+                              style: TextStyle(color: Colors.red.shade600)),
                         ),
                       ],
                     ),
                   ),
-                );
-              },
-            ),
-          ),
-        const SizedBox(height: 20),
-        ElevatedButton(
-            onPressed: () => _showImageUploadDialog(section: 'gallery'),
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF008000),
-                foregroundColor: Colors.white),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.add_photo_alternate),
-                SizedBox(width: 8),
-                Text("Subir Imagen"),
-              ],
-            )),
+                ],
+              ),
+            );
+          }),
       ],
     );
   }
 
-  Widget _buildVideosSection() {
-    final sectionVideos = _getSectionContent("video")
-        .where((item) => item["section"] != "hero")
-        .toList();
+  // ============================================================================
+  // TAB 3: TEXTOS (BANNER Y REDES SIN SCROLL) + ENLACES DE REDES SOCIALES
+  // ============================================================================
+  Widget _buildTextsAndSocialTab() {
+    final texts = _getTextItems();
+    final networks = [
+      {
+        'section': 'social_facebook',
+        'name': 'Facebook',
+        'hint': 'https://www.facebook.com/tu_colegio',
+        'icon': Icons.facebook_rounded,
+        'color': const Color(0xFF1877F2),
+      },
+      {
+        'section': 'social_instagram',
+        'name': 'Instagram',
+        'hint': 'https://www.instagram.com/tu_colegio',
+        'icon': Icons.camera_alt_rounded,
+        'color': const Color(0xFFE1306C),
+      },
+      {
+        'section': 'social_youtube',
+        'name': 'YouTube',
+        'hint': 'https://www.youtube.com/@tu_colegio',
+        'icon': Icons.play_circle_fill_rounded,
+        'color': const Color(0xFFFF0000),
+      },
+      {
+        'section': 'social_x',
+        'name': 'X (Twitter)',
+        'hint': 'https://x.com/tu_colegio',
+        'icon': Icons.alternate_email_rounded,
+        'color': const Color(0xFF111827),
+      },
+    ];
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
       children: [
-        const Text("Videos",
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 10),
-        const Text(
-          "Límite de tamaño: 200MB | Hasta 20 min | Cualquier formato (se optimiza automáticamente a MP4)",
-          style: TextStyle(fontSize: 12, color: Colors.grey),
+        _sectionHeader(
+          title: 'Banner y Publicaciones',
+          subtitle:
+              'El contenido de Redes Sociales crece hacia abajo en la web sin límite ni scroll.',
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
         Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
-            ElevatedButton(
-                onPressed: () => _addVideo(section: 'videos'),
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF008000),
-                    foregroundColor: Colors.white),
-                child: const Text("Agregar Video URL")),
-            ElevatedButton(
-                onPressed: () => _showVideoUploadDialog(section: 'videos'),
-                style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF008000),
-                    foregroundColor: Colors.white),
-                child: const Text("Subir Video Local")),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: () => _showTextDialog(section: 'banner'),
+                style: ElevatedButton.styleFrom(backgroundColor: kInemGreenDark),
+                icon: const Icon(Icons.title_rounded, size: 18),
+                label: const Text('Nuevo Banner'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: () => _showTextDialog(section: 'social'),
+                icon: const Icon(Icons.post_add_rounded, size: 18),
+                label: const Text('Nueva Publicación'),
+              ),
+            ),
           ],
         ),
-        const SizedBox(height: 10),
-        if (sectionVideos.isEmpty)
-          const Card(
-              child: Padding(
-                  padding: EdgeInsets.all(16.0),
-                  child: Text("No hay videos disponibles")))
+        const SizedBox(height: 14),
+        if (texts.isEmpty)
+          _emptyStateCard(
+            icon: Icons.article_outlined,
+            title: 'Sin textos publicados',
+            subtitle: 'Agrega un texto de banner o una publicación institucional.',
+          )
         else
-          ...sectionVideos.map((item) => Card(
-                elevation: 5,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10)),
-                color: const Color(0xFFFFC107).withValues(alpha: 0.2),
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    children: [
-                      Text("Video ${item["id"]}",
-                          style: const TextStyle(
-                              fontSize: 18, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 10),
-                      if (item["content_value"]
-                          .toString()
-                          .startsWith("http")) ...[
-                        GestureDetector(
-                          onTap: () => _launchYouTubeUrl(item["content_value"]),
-                          child: Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                                color: Colors.blue[50],
-                                borderRadius: BorderRadius.circular(8)),
-                            child: const Text("Ver en YouTube",
-                                style: TextStyle(
-                                    color: Colors.blue,
-                                    decoration: TextDecoration.underline)),
+          ...texts.map((item) {
+            final id = int.parse(item['id'].toString());
+            final section = item['section'].toString();
+            final value = item['content_value'].toString();
+            final isBanner = section == 'banner';
+            return Card(
+              margin: const EdgeInsets.only(bottom: 12),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        _badgeChip(
+                          isBanner ? 'Banner Principal' : 'Redes Sociales',
+                          isBanner ? const Color(0xFF3A4046) : kInemGreen,
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          icon: const Icon(Icons.edit_outlined,
+                              color: kInemGreen),
+                          tooltip: 'Editar',
+                          onPressed: () => _showTextDialog(
+                            section: section,
+                            editId: id,
+                            initialValue: value,
                           ),
                         ),
-                      ] else ...[
-                        AspectRatio(
-                          aspectRatio: 16 / 9,
-                          child: Container(
-                            color: Colors.black,
-                            child: Center(
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(Icons.videocam,
-                                      color: Colors.white, size: 50),
-                                  const SizedBox(height: 10),
-                                  Text("Video: ${item["content_value"]}",
-                                      style:
-                                          const TextStyle(color: Colors.white)),
-                                ],
-                              ),
-                            ),
-                          ),
+                        IconButton(
+                          icon: Icon(Icons.delete_outline_rounded,
+                              color: Colors.red.shade600),
+                          tooltip: 'Eliminar',
+                          onPressed: () =>
+                              _confirmAndDelete(id, 'esta publicación'),
                         ),
                       ],
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          IconButton(
-                            onPressed: () => _showEditContentDialog(
-                                int.parse(item["id"]),
-                                "videos",
-                                "video",
-                                item["content_value"]),
-                            icon: const Icon(Icons.edit,
-                                color: Color(0xFF008000)),
-                          ),
-                          IconButton(
-                              onPressed: () =>
-                                  _deleteContent(int.parse(item["id"])),
-                              icon:
-                                  const Icon(Icons.delete, color: Colors.red)),
-                        ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      value,
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        height: 1.45,
+                        color: kTextDark,
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              )),
+              ),
+            );
+          }),
+        const SizedBox(height: 22),
+        _sectionHeader(
+          title: 'Enlaces de Redes Sociales',
+          subtitle:
+              'Configura o cambia los links de los botones oficiales en la web.',
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Column(
+            children: List.generate(networks.length, (i) {
+              final net = networks[i];
+              final section = net['section'] as String;
+              final name = net['name'] as String;
+              final hint = net['hint'] as String;
+              final icon = net['icon'] as IconData;
+              final color = net['color'] as Color;
+              final existing = _getSocialLinkItem(section);
+              final url = existing?['content_value']?.toString() ?? '';
+
+              return Column(
+                children: [
+                  ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: color.withValues(alpha: 0.12),
+                      child: Icon(icon, color: color, size: 22),
+                    ),
+                    title: Text(name,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(
+                      url.isNotEmpty ? url : 'Sin enlace configurado',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: url.isNotEmpty ? kTextDark : kTextMuted,
+                      ),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (url.isNotEmpty)
+                          IconButton(
+                            icon: const Icon(Icons.open_in_new_rounded,
+                                size: 20, color: Colors.blue),
+                            tooltip: 'Probar enlace',
+                            onPressed: () => _openExternalUrl(url),
+                          ),
+                        IconButton(
+                          icon: Icon(
+                            existing != null
+                                ? Icons.edit_outlined
+                                : Icons.add_link_rounded,
+                            color: kInemGreen,
+                          ),
+                          tooltip: existing != null ? 'Cambiar' : 'Agregar',
+                          onPressed: () => _showSocialLinkDialog(
+                            section: section,
+                            networkName: name,
+                            hintUrl: hint,
+                            existingItem: existing,
+                          ),
+                        ),
+                        if (existing != null)
+                          IconButton(
+                            icon: Icon(Icons.delete_outline_rounded,
+                                size: 20, color: Colors.red.shade600),
+                            tooltip: 'Eliminar',
+                            onPressed: () => _confirmAndDelete(
+                              int.parse(existing['id'].toString()),
+                              'el enlace de $name',
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (i < networks.length - 1)
+                    Divider(height: 1, color: Colors.grey.shade200),
+                ],
+              );
+            }),
+          ),
+        ),
       ],
+    );
+  }
+
+  // ============================================================================
+  // TAB 4: GALERÍA DE IMÁGENES (GRID 2 COLUMNAS)
+  // ============================================================================
+  Widget _buildGalleryTab() {
+    final images = _getGalleryItems();
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
+      children: [
+        _sectionHeader(
+          title: 'Galería de Imágenes',
+          subtitle: 'Toca cualquier fotografía para ampliarla.',
+          trailing: ElevatedButton.icon(
+            onPressed: _isUploading
+                ? null
+                : () => _showMediaPickerSheet(
+                      isImage: true,
+                      section: 'gallery',
+                      title: 'Subir Foto a Galería',
+                    ),
+            icon: const Icon(Icons.add_photo_alternate_rounded, size: 18),
+            label: const Text('Subir'),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (images.isEmpty)
+          _emptyStateCard(
+            icon: Icons.photo_library_outlined,
+            title: 'Sin fotografías en galería',
+            subtitle: 'Sube fotos desde tu celular o toma una foto nueva.',
+          )
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: images.length,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 0.95,
+            ),
+            itemBuilder: (_, idx) {
+              final item = images[idx];
+              final id = int.parse(item['id'].toString());
+              final url =
+                  'https://www.inemsoledad.com.co/${item['content_value']}';
+              return Card(
+                clipBehavior: Clip.antiAlias,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    GestureDetector(
+                      onTap: () => _showFullImage(url),
+                      child: Image.network(
+                        url,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const Center(
+                          child: Icon(Icons.broken_image_outlined,
+                              color: kTextMuted),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 6,
+                      right: 6,
+                      child: Material(
+                        color: Colors.black54,
+                        shape: const CircleBorder(),
+                        child: IconButton(
+                          constraints: const BoxConstraints(
+                              minWidth: 34, minHeight: 34),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.delete_outline_rounded,
+                              color: Colors.white, size: 18),
+                          onPressed: () =>
+                              _confirmAndDelete(id, 'esta fotografía'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  // ============================================================================
+  // TAB 5: VIDEOS
+  // ============================================================================
+  Widget _buildVideosTab() {
+    final videos = _getVideoItems();
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
+      children: [
+        _sectionHeader(
+          title: 'Videos Institucionales',
+          subtitle:
+              'Agrega enlaces de YouTube/Facebook o sube videos desde tu celular.',
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isUploading
+                    ? null
+                    : () => _showAddVideoLinkDialog(section: 'videos'),
+                style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFC62828)),
+                icon: const Icon(Icons.link_rounded, size: 18),
+                label: const Text('YouTube / FB'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _isUploading
+                    ? null
+                    : () => _showMediaPickerSheet(
+                          isImage: false,
+                          section: 'videos',
+                          title: 'Subir Video Local',
+                        ),
+                icon: const Icon(Icons.video_call_rounded, size: 19),
+                label: const Text('Subir Video'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (videos.isEmpty)
+          _emptyStateCard(
+            icon: Icons.video_library_outlined,
+            title: 'No hay videos publicados',
+            subtitle:
+                'Publica enlaces de YouTube/Facebook o sube un video desde tu galería.',
+          )
+        else
+          ...videos.map((item) {
+            final id = int.parse(item['id'].toString());
+            final value = item['content_value'].toString();
+            final isExternal = value.startsWith('http');
+            final isFacebook =
+                value.contains('facebook.com') || value.contains('fb.watch');
+
+            return Card(
+              margin: const EdgeInsets.only(bottom: 12),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        _badgeChip(
+                          isFacebook
+                              ? 'Facebook'
+                              : isExternal
+                                  ? 'YouTube / Enlace'
+                                  : 'Video Local',
+                          isFacebook
+                              ? const Color(0xFF1877F2)
+                              : isExternal
+                                  ? Colors.red.shade700
+                                  : kInemGreen,
+                        ),
+                        const Spacer(),
+                        if (isExternal)
+                          IconButton(
+                            icon: const Icon(Icons.edit_outlined,
+                                color: kInemGreen),
+                            onPressed: () => _showEditVideoUrlDialog(id, value),
+                          ),
+                        IconButton(
+                          icon: Icon(Icons.delete_outline_rounded,
+                              color: Colors.red.shade600),
+                          onPressed: () => _confirmAndDelete(id, 'este video'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    InkWell(
+                      onTap: isExternal ? () => _openExternalUrl(value) : null,
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: isExternal
+                              ? kSurfaceBg
+                              : const Color(0xFF131B23),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              isFacebook
+                                  ? Icons.facebook_rounded
+                                  : isExternal
+                                      ? Icons.play_circle_fill_rounded
+                                      : Icons.movie_rounded,
+                              color: isFacebook
+                                  ? const Color(0xFF1877F2)
+                                  : isExternal
+                                      ? Colors.red.shade700
+                                      : kInemGold,
+                              size: 28,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                value,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: isExternal ? kTextDark : Colors.white,
+                                ),
+                              ),
+                            ),
+                            if (isExternal)
+                              const Icon(Icons.open_in_new_rounded,
+                                  size: 18, color: kTextMuted),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  // Widgets auxiliares reutilizables
+  Widget _sectionHeader({
+    required String title,
+    required String subtitle,
+    Widget? trailing,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w800,
+                  color: kTextDark,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                style: const TextStyle(fontSize: 12.5, color: kTextMuted),
+              ),
+            ],
+          ),
+        ),
+        if (trailing != null) ...[
+          const SizedBox(width: 10),
+          trailing,
+        ],
+      ],
+    );
+  }
+
+  Widget _badgeChip(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: color,
+          fontWeight: FontWeight.w700,
+          fontSize: 12,
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyStateCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+  }) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+        child: Column(
+          children: [
+            Icon(icon, size: 46, color: kInemGreen.withValues(alpha: 0.45)),
+            const SizedBox(height: 10),
+            Text(
+              title,
+              style: const TextStyle(
+                fontWeight: FontWeight.w700,
+                fontSize: 15.5,
+                color: kTextDark,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 13, color: kTextMuted),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
