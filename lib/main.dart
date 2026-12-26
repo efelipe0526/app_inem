@@ -993,8 +993,100 @@ class _HomeScreenState extends State<HomeScreen> {
     return normalized;
   }
 
+  bool _isTikTokUrl(String rawUrl) {
+    return RegExp(
+      r'(?:^|\/\/|\.)tiktok\.com(?:\/|$)',
+      caseSensitive: false,
+    ).hasMatch(rawUrl.trim());
+  }
+
+  String _cleanCanonicalTikTokUrl(String rawUrl) {
+    var clean = rawUrl.trim();
+    clean = clean.replaceFirst(
+      RegExp(r'^https?:\/\/(?:m|mobile)\.tiktok\.com', caseSensitive: false),
+      'https://www.tiktok.com',
+    );
+    clean = clean.replaceFirst(
+      RegExp(r'^http:\/\/(?:www\.)?tiktok\.com', caseSensitive: false),
+      'https://www.tiktok.com',
+    );
+    clean = clean.replaceFirst(
+      RegExp(r'^https:\/\/tiktok\.com', caseSensitive: false),
+      'https://www.tiktok.com',
+    );
+
+    final userMatch = RegExp(
+      r'^(https:\/\/www\.tiktok\.com\/@[^\/?#]+\/(?:video|photo)\/\d+)',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (userMatch != null) return userMatch.group(1)!;
+
+    final directMatch = RegExp(
+      r'^https:\/\/www\.tiktok\.com\/(?:v|video)\/(\d+)',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (directMatch != null) {
+      return 'https://www.tiktok.com/video/${directMatch.group(1)!}';
+    }
+
+    final embedMatch = RegExp(
+      r'^https:\/\/www\.tiktok\.com\/(?:player\/v\d+|embed(?:\/v\d+)?)\/(\d+)',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (embedMatch != null) {
+      return 'https://www.tiktok.com/video/${embedMatch.group(1)!}';
+    }
+
+    return '';
+  }
+
+  Future<String> _resolveTikTokShareUrl(String rawUrl) async {
+    final normalized = _normalizeExternalUrl(rawUrl);
+    final alreadyCanonical = _cleanCanonicalTikTokUrl(normalized);
+    if (alreadyCanonical.isNotEmpty) return alreadyCanonical;
+
+    final isShortLink = RegExp(
+      r'^https?:\/\/(?:(?:vt|vm)\.tiktok\.com\/|(?:www\.|m\.)?tiktok\.com\/t\/)',
+      caseSensitive: false,
+    ).hasMatch(normalized);
+    if (!isShortLink) return normalized;
+
+    final client = http.Client();
+    try {
+      var current = normalized;
+      for (var hop = 0; hop < 5; hop++) {
+        final currentUri = Uri.parse(current);
+        final req = http.Request('GET', currentUri)
+          ..followRedirects = false
+          ..headers['User-Agent'] =
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+        final streamed =
+            await client.send(req).timeout(const Duration(seconds: 8));
+        await streamed.stream.drain<void>();
+
+        final location = streamed.headers['location'];
+        if (location == null || location.isEmpty) break;
+
+        final nextUrl = currentUri.resolve(location).toString();
+        final canonical = _cleanCanonicalTikTokUrl(nextUrl);
+        if (canonical.isNotEmpty) return canonical;
+
+        if (!_isTikTokUrl(nextUrl)) break;
+        current = nextUrl;
+      }
+    } catch (_) {
+      // Si falla la resolución en el móvil, el servidor (api.php) también lo resuelve
+    } finally {
+      client.close();
+    }
+    return normalized;
+  }
+
   Future<String> _normalizeVideoUrl(String rawUrl) async {
     final trimmed = rawUrl.trim();
+    if (_isTikTokUrl(trimmed)) {
+      return await _resolveTikTokShareUrl(trimmed);
+    }
     if (trimmed.contains('facebook.com') || trimmed.contains('fb.watch')) {
       return await _resolveFacebookShareUrl(trimmed);
     }
@@ -1321,8 +1413,8 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(isHero
-            ? 'Video de YouTube o Facebook'
-            : 'Agregar Video (YouTube / Facebook)'),
+            ? 'Video de YouTube, Facebook o TikTok'
+            : 'Agregar Video (YT / FB / TikTok)'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1331,12 +1423,12 @@ class _HomeScreenState extends State<HomeScreen> {
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
                 labelText: 'Enlace del video',
-                hintText: 'https://youtu.be/... o https://www.facebook.com/...',
+                hintText: 'YouTube, Facebook o https://vt.tiktok.com/...',
               ),
             ),
             const SizedBox(height: 10),
             const Text(
-              'Acepta YouTube (normal y Shorts) y videos/Reels públicos de Facebook, incluidos enlaces de Compartir.',
+              'Acepta YouTube (normal y Shorts), videos/Reels públicos de Facebook y enlaces de TikTok (incluidos vt.tiktok.com).',
               style: TextStyle(fontSize: 12, color: kTextMuted),
             ),
           ],
@@ -1458,7 +1550,7 @@ class _HomeScreenState extends State<HomeScreen> {
           controller: controller,
           keyboardType: TextInputType.url,
           decoration: const InputDecoration(
-            labelText: 'URL de YouTube o Facebook',
+            labelText: 'URL de YouTube, Facebook o TikTok',
           ),
         ),
         actions: [
@@ -1961,7 +2053,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _sectionHeader(
           title: 'Portada Principal',
           subtitle:
-              'Cambia el banner superior de la web por un video de YouTube o Facebook, un video local o imágenes.',
+              'Cambia el banner superior de la web por un video de YouTube, Facebook o TikTok, un video local o imágenes.',
         ),
         const SizedBox(height: 12),
         Row(
@@ -1976,7 +2068,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
                 icon: const Icon(Icons.link_rounded, size: 18),
-                label: const Text('YouTube / FB',
+                label: const Text('Enlace',
                     overflow: TextOverflow.ellipsis),
               ),
             ),
@@ -2087,6 +2179,8 @@ class _HomeScreenState extends State<HomeScreen> {
         value.contains('youtube.com') || value.contains('youtu.be');
     final isFacebook =
         value.contains('facebook.com') || value.contains('fb.watch');
+    final isTikTok = _isTikTokUrl(value);
+    final isExternalLink = isYouTube || isFacebook || isTikTok;
     final fullUrl = value.startsWith('http')
         ? value
         : 'https://www.inemsoledad.com.co/$value';
@@ -2101,21 +2195,25 @@ class _HomeScreenState extends State<HomeScreen> {
             Row(
               children: [
                 _badgeChip(
-                  isFacebook
-                      ? 'Facebook'
-                      : isYouTube
-                          ? 'YouTube'
-                          : isVideo
-                              ? 'Video Local'
-                              : 'Imagen Portada',
-                  isFacebook
-                      ? const Color(0xFF1877F2)
-                      : isYouTube
-                          ? Colors.red.shade700
-                          : kInemGreen,
+                  isTikTok
+                      ? 'TikTok'
+                      : isFacebook
+                          ? 'Facebook'
+                          : isYouTube
+                              ? 'YouTube'
+                              : isVideo
+                                  ? 'Video Local'
+                                  : 'Imagen Portada',
+                  isTikTok
+                      ? const Color(0xFFEE1D52)
+                      : isFacebook
+                          ? const Color(0xFF1877F2)
+                          : isYouTube
+                              ? Colors.red.shade700
+                              : kInemGreen,
                 ),
                 const Spacer(),
-                if (isYouTube || isFacebook)
+                if (isExternalLink)
                   IconButton(
                     icon: const Icon(Icons.edit_outlined, color: kInemGreen),
                     tooltip: 'Editar enlace',
@@ -2150,7 +2248,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               )
-            else if (isYouTube || isFacebook)
+            else if (isExternalLink)
               InkWell(
                 onTap: () => _openExternalUrl(value),
                 borderRadius: BorderRadius.circular(12),
@@ -2158,20 +2256,26 @@ class _HomeScreenState extends State<HomeScreen> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: isFacebook
-                        ? const Color(0xFF1877F2).withValues(alpha: 0.08)
-                        : Colors.red.withValues(alpha: 0.08),
+                    color: isTikTok
+                        ? const Color(0xFFEE1D52).withValues(alpha: 0.08)
+                        : isFacebook
+                            ? const Color(0xFF1877F2).withValues(alpha: 0.08)
+                            : Colors.red.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
                     children: [
                       Icon(
-                        isFacebook
-                            ? Icons.facebook_rounded
-                            : Icons.play_circle_fill_rounded,
-                        color: isFacebook
-                            ? const Color(0xFF1877F2)
-                            : Colors.red.shade700,
+                        isTikTok
+                            ? Icons.music_note_rounded
+                            : isFacebook
+                                ? Icons.facebook_rounded
+                                : Icons.play_circle_fill_rounded,
+                        color: isTikTok
+                            ? const Color(0xFFEE1D52)
+                            : isFacebook
+                                ? const Color(0xFF1877F2)
+                                : Colors.red.shade700,
                         size: 28,
                       ),
                       const SizedBox(width: 12),
@@ -2183,9 +2287,11 @@ class _HomeScreenState extends State<HomeScreen> {
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w500,
-                            color: isFacebook
-                                ? const Color(0xFF1877F2)
-                                : Colors.red.shade800,
+                            color: isTikTok
+                                ? const Color(0xFFBE123C)
+                                : isFacebook
+                                    ? const Color(0xFF1877F2)
+                                    : Colors.red.shade800,
                           ),
                         ),
                       ),
@@ -2341,6 +2447,13 @@ class _HomeScreenState extends State<HomeScreen> {
         'hint': 'https://x.com/tu_colegio',
         'icon': Icons.alternate_email_rounded,
         'color': const Color(0xFF111827),
+      },
+      {
+        'section': 'social_tiktok',
+        'name': 'TikTok',
+        'hint': 'https://www.tiktok.com/@inemsoledad',
+        'icon': Icons.music_note_rounded,
+        'color': const Color(0xFFEE1D52),
       },
     ];
 
@@ -2621,7 +2734,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _sectionHeader(
           title: 'Videos Institucionales',
           subtitle:
-              'Agrega enlaces de YouTube/Facebook o sube videos desde tu celular.',
+              'Agrega enlaces de YouTube, Facebook o TikTok, o sube videos desde tu celular.',
         ),
         const SizedBox(height: 12),
         Row(
@@ -2634,7 +2747,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFFC62828)),
                 icon: const Icon(Icons.link_rounded, size: 18),
-                label: const Text('YouTube / FB'),
+                label: const Text('YT / FB / TikTok',
+                    overflow: TextOverflow.ellipsis),
               ),
             ),
             const SizedBox(width: 10),
@@ -2659,7 +2773,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: Icons.video_library_outlined,
             title: 'No hay videos publicados',
             subtitle:
-                'Publica enlaces de YouTube/Facebook o sube un video desde tu galería.',
+                'Publica enlaces de YouTube, Facebook o TikTok, o sube un video desde tu galería.',
           )
         else
           ...videos.map((item) {
@@ -2668,6 +2782,7 @@ class _HomeScreenState extends State<HomeScreen> {
             final isExternal = value.startsWith('http');
             final isFacebook =
                 value.contains('facebook.com') || value.contains('fb.watch');
+            final isTikTok = _isTikTokUrl(value);
 
             return Card(
               margin: const EdgeInsets.only(bottom: 12),
@@ -2679,16 +2794,20 @@ class _HomeScreenState extends State<HomeScreen> {
                     Row(
                       children: [
                         _badgeChip(
-                          isFacebook
-                              ? 'Facebook'
-                              : isExternal
-                                  ? 'YouTube / Enlace'
-                                  : 'Video Local',
-                          isFacebook
-                              ? const Color(0xFF1877F2)
-                              : isExternal
-                                  ? Colors.red.shade700
-                                  : kInemGreen,
+                          isTikTok
+                              ? 'TikTok'
+                              : isFacebook
+                                  ? 'Facebook'
+                                  : isExternal
+                                      ? 'YouTube / Enlace'
+                                      : 'Video Local',
+                          isTikTok
+                              ? const Color(0xFFEE1D52)
+                              : isFacebook
+                                  ? const Color(0xFF1877F2)
+                                  : isExternal
+                                      ? Colors.red.shade700
+                                      : kInemGreen,
                         ),
                         const Spacer(),
                         if (isExternal)
@@ -2720,16 +2839,20 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: Row(
                           children: [
                             Icon(
-                              isFacebook
-                                  ? Icons.facebook_rounded
-                                  : isExternal
-                                      ? Icons.play_circle_fill_rounded
-                                      : Icons.movie_rounded,
-                              color: isFacebook
-                                  ? const Color(0xFF1877F2)
-                                  : isExternal
-                                      ? Colors.red.shade700
-                                      : kInemGold,
+                              isTikTok
+                                  ? Icons.music_note_rounded
+                                  : isFacebook
+                                      ? Icons.facebook_rounded
+                                      : isExternal
+                                          ? Icons.play_circle_fill_rounded
+                                          : Icons.movie_rounded,
+                              color: isTikTok
+                                  ? const Color(0xFFEE1D52)
+                                  : isFacebook
+                                      ? const Color(0xFF1877F2)
+                                      : isExternal
+                                          ? Colors.red.shade700
+                                          : kInemGold,
                               size: 28,
                             ),
                             const SizedBox(width: 12),
