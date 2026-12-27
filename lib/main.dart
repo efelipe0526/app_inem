@@ -45,6 +45,11 @@ class InemApiClient {
     'https://inem-proxy-api.onrender.com/api/change_credentials.php',
   ];
 
+  static const List<String> _visitsUrls = [
+    'https://www.inemsoledad.com.co/api/visits.php',
+    'https://inem-proxy-api.onrender.com/api/visits.php',
+  ];
+
   static List<int> _orderedIndices() =>
       _preferredHostIndex == 0 ? [0, 1] : [1, 0];
 
@@ -172,6 +177,16 @@ class InemApiClient {
             body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 20)),
+    );
+  }
+
+  static Future<http.Response> getVisitsStats(String token) {
+    return _runWithFallback(
+      _visitsUrls,
+      (uri) => http.get(
+        uri,
+        headers: {'Authorization': token, 'Accept': 'application/json'},
+      ).timeout(const Duration(seconds: 15)),
     );
   }
 
@@ -2395,6 +2410,18 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _showVisitsStatsSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _VisitsStatsSheet(token: widget.token),
+    );
+  }
+
   Future<void> _logout() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -2437,6 +2464,11 @@ class _HomeScreenState extends State<HomeScreen> {
         title: const Text('Colegio INEM Soledad'),
         actions: [
           IconButton(
+            tooltip: 'Estadísticas de visitas',
+            onPressed: _showVisitsStatsSheet,
+            icon: const Icon(Icons.bar_chart_rounded),
+          ),
+          IconButton(
             tooltip: 'Actualizar datos',
             onPressed: _isRefreshing ? null : () => _fetchContent(silent: false),
             icon: _isRefreshing
@@ -2454,7 +2486,9 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'Opciones',
             icon: const Icon(Icons.more_vert_rounded),
             onSelected: (value) {
-              if (value == 'password') {
+              if (value == 'stats') {
+                _showVisitsStatsSheet();
+              } else if (value == 'password') {
                 _showChangePasswordDialog();
               } else if (value == 'web') {
                 _openExternalUrl('https://www.inemsoledad.com.co');
@@ -2463,6 +2497,15 @@ class _HomeScreenState extends State<HomeScreen> {
               }
             },
             itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'stats',
+                child: ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.bar_chart_rounded, color: kInemGreen),
+                  title: Text('Estadísticas de visitas'),
+                ),
+              ),
               PopupMenuItem(
                 value: 'web',
                 child: ListTile(
@@ -3642,6 +3685,460 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+// ============================================================================
+// PANEL DE ESTADÍSTICAS DE VISITAS (BAJO DEMANDA: DÍA, MES, AÑO Y TOTAL)
+// ============================================================================
+class _VisitsStatsSheet extends StatefulWidget {
+  final String token;
+  const _VisitsStatsSheet({required this.token});
+
+  @override
+  State<_VisitsStatsSheet> createState() => _VisitsStatsSheetState();
+}
+
+class _VisitsStatsSheetState extends State<_VisitsStatsSheet> {
+  bool _isLoading = true;
+  String? _error;
+  Map<String, dynamic>? _stats;
+
+  static const List<String> _monthNames = [
+    '',
+    'Ene',
+    'Feb',
+    'Mar',
+    'Abr',
+    'May',
+    'Jun',
+    'Jul',
+    'Ago',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dic',
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadStats();
+  }
+
+  Future<void> _loadStats() async {
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+    try {
+      final response = await InemApiClient.getVisitsStats(widget.token);
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map && decoded['success'] == true) {
+          if (mounted) {
+            setState(() {
+              _stats = Map<String, dynamic>.from(decoded);
+              _isLoading = false;
+            });
+          }
+          return;
+        }
+        throw Exception(
+          decoded is Map && decoded['error'] != null
+              ? decoded['error'].toString()
+              : 'Respuesta inválida del servidor',
+        );
+      }
+      throw Exception('Error HTTP ${response.statusCode}');
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _error =
+              'No se pudieron cargar las estadísticas. Verifica que api/visits.php esté desplegado en el servidor y tu conexión a internet.';
+        });
+      }
+    }
+  }
+
+  int _readInt(Map<String, dynamic>? section, String key) {
+    if (section == null) return 0;
+    return int.tryParse(section[key]?.toString() ?? '0') ?? 0;
+  }
+
+  String _formatDateLabel(String isoDate) {
+    final parts = isoDate.split('-');
+    if (parts.length != 3) return isoDate;
+    final m = int.tryParse(parts[1]) ?? 0;
+    final mLabel = (m >= 1 && m <= 12) ? _monthNames[m] : parts[1];
+    return '${parts[2]} $mLabel';
+  }
+
+  String _formatMonthLabel(String ym) {
+    final parts = ym.split('-');
+    if (parts.length != 2) return ym;
+    final m = int.tryParse(parts[1]) ?? 0;
+    final mLabel = (m >= 1 && m <= 12) ? _monthNames[m] : parts[1];
+    return '$mLabel ${parts[0]}';
+  }
+
+  Widget _statCard({
+    required String title,
+    required String subtitle,
+    required int visits,
+    required int unique,
+    required IconData icon,
+    required Color color,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withValues(alpha: 0.22)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '$visits',
+            style: const TextStyle(
+              fontSize: 26,
+              fontWeight: FontWeight.w800,
+              color: kTextDark,
+              height: 1.05,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '$unique ${unique == 1 ? "visitante único" : "visitantes únicos"}',
+            style: const TextStyle(fontSize: 11.5, color: kTextMuted),
+          ),
+          Text(
+            subtitle,
+            style: TextStyle(
+              fontSize: 11,
+              color: color.withValues(alpha: 0.85),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final maxHeight = MediaQuery.of(context).size.height * 0.82;
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 42,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade300,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  CircleAvatar(
+                    backgroundColor: kInemGreen.withValues(alpha: 0.14),
+                    child: const Icon(Icons.bar_chart_rounded,
+                        color: kInemGreen),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Estadísticas de Visitas',
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                            color: kTextDark,
+                          ),
+                        ),
+                        Text(
+                          'Página web inemsoledad.com.co (Hora Colombia)',
+                          style: TextStyle(fontSize: 12, color: kTextMuted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Actualizar',
+                    onPressed: _isLoading ? null : _loadStats,
+                    icon: const Icon(Icons.refresh_rounded, color: kInemGreen),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (_isLoading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 42),
+                  child: Column(
+                    children: [
+                      CircularProgressIndicator(color: kInemGreen),
+                      SizedBox(height: 12),
+                      Text(
+                        'Consultando visitas...',
+                        style: TextStyle(color: kTextMuted),
+                      ),
+                    ],
+                  ),
+                )
+              else if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Column(
+                    children: [
+                      Icon(Icons.cloud_off_rounded,
+                          size: 44, color: Colors.orange.shade700),
+                      const SizedBox(height: 10),
+                      Text(
+                        _error!,
+                        textAlign: TextAlign.center,
+                        style:
+                            const TextStyle(fontSize: 13, color: kTextMuted),
+                      ),
+                      const SizedBox(height: 14),
+                      ElevatedButton.icon(
+                        onPressed: _loadStats,
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('Reintentar'),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: _buildStatsContent(),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatsContent() {
+    final stats = _stats!;
+    final todayMap = stats['today'] is Map
+        ? Map<String, dynamic>.from(stats['today'] as Map)
+        : null;
+    final monthMap = stats['month'] is Map
+        ? Map<String, dynamic>.from(stats['month'] as Map)
+        : null;
+    final yearMap = stats['year'] is Map
+        ? Map<String, dynamic>.from(stats['year'] as Map)
+        : null;
+    final totalMap = stats['total'] is Map
+        ? Map<String, dynamic>.from(stats['total'] as Map)
+        : null;
+
+    final todayDate = stats['today_date']?.toString() ?? '';
+    final monthLabel = _formatMonthLabel(monthMap?['label']?.toString() ?? '');
+    final yearLabel = yearMap?['label']?.toString() ?? '';
+
+    final recentDays = (stats['recent_days'] as List?) ?? const [];
+    final recentMonths = (stats['recent_months'] as List?) ?? const [];
+    final maxDayVisits = recentDays.fold<int>(1, (prev, item) {
+      final v = int.tryParse((item as Map)['visits']?.toString() ?? '0') ?? 0;
+      return v > prev ? v : prev;
+    });
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GridView.count(
+          crossAxisCount: 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          crossAxisSpacing: 10,
+          mainAxisSpacing: 10,
+          childAspectRatio: 1.25,
+          children: [
+            _statCard(
+              title: 'Hoy',
+              subtitle: _formatDateLabel(todayDate),
+              visits: _readInt(todayMap, 'visits'),
+              unique: _readInt(todayMap, 'unique'),
+              icon: Icons.today_rounded,
+              color: kInemGreen,
+            ),
+            _statCard(
+              title: 'Este Mes',
+              subtitle: monthLabel,
+              visits: _readInt(monthMap, 'visits'),
+              unique: _readInt(monthMap, 'unique'),
+              icon: Icons.calendar_month_rounded,
+              color: Colors.indigo.shade600,
+            ),
+            _statCard(
+              title: 'Este Año',
+              subtitle: 'Año $yearLabel',
+              visits: _readInt(yearMap, 'visits'),
+              unique: _readInt(yearMap, 'unique'),
+              icon: Icons.date_range_rounded,
+              color: Colors.teal.shade700,
+            ),
+            _statCard(
+              title: 'Total Histórico',
+              subtitle: 'Acumulado',
+              visits: _readInt(totalMap, 'visits'),
+              unique: _readInt(totalMap, 'unique'),
+              icon: Icons.public_rounded,
+              color: Colors.orange.shade800,
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        const Text(
+          'Últimos 7 días',
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w800,
+            color: kTextDark,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (recentDays.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: kSurfaceBg,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Text(
+              'Aún no se registran visitas desde la activación del contador.',
+              style: TextStyle(fontSize: 13, color: kTextMuted),
+            ),
+          )
+        else
+          ...recentDays.map((item) {
+            final row = Map<String, dynamic>.from(item as Map);
+            final date = row['date']?.toString() ?? '';
+            final visits = int.tryParse(row['visits']?.toString() ?? '0') ?? 0;
+            final unique = int.tryParse(row['unique']?.toString() ?? '0') ?? 0;
+            final ratio = (visits / maxDayVisits).clamp(0.05, 1.0);
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        _formatDateLabel(date),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: kTextDark,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '$visits visitas · $unique únicos',
+                        style:
+                            const TextStyle(fontSize: 12, color: kTextMuted),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: ratio,
+                      minHeight: 7,
+                      backgroundColor: Colors.grey.shade200,
+                      valueColor:
+                          const AlwaysStoppedAnimation<Color>(kInemGreen),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        if (recentMonths.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          const Text(
+            'Resumen mensual',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              color: kTextDark,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            decoration: BoxDecoration(
+              color: kSurfaceBg,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Column(
+              children: List.generate(recentMonths.length, (i) {
+                final row = Map<String, dynamic>.from(recentMonths[i] as Map);
+                final m = row['month']?.toString() ?? '';
+                final v = int.tryParse(row['visits']?.toString() ?? '0') ?? 0;
+                final u = int.tryParse(row['unique']?.toString() ?? '0') ?? 0;
+                return Column(
+                  children: [
+                    ListTile(
+                      dense: true,
+                      title: Text(
+                        _formatMonthLabel(m),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      trailing: Text(
+                        '$v visitas ($u únicos)',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: kInemGreenDark,
+                        ),
+                      ),
+                    ),
+                    if (i < recentMonths.length - 1)
+                      Divider(height: 1, color: Colors.grey.shade300),
+                  ],
+                );
+              }),
+            ),
+          ),
+        ],
+      ],
     );
   }
 }
