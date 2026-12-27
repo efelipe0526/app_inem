@@ -5,6 +5,7 @@ import 'dart:io' show File, Platform;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:image_picker/image_picker.dart';
@@ -763,6 +764,8 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   static const String _cacheKey = 'cached_website_content_v1';
+  static const MethodChannel _shareChannel =
+      MethodChannel('com.example.inem_application/share');
 
   List<dynamic> _content = [];
   bool _isInitialLoading = true;
@@ -781,12 +784,34 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _bootstrap();
+    _initShareReceiver();
   }
 
   @override
   void dispose() {
     _syncTimer?.cancel();
+    if (!kIsWeb && Platform.isAndroid) {
+      _shareChannel.setMethodCallHandler(null);
+    }
     super.dispose();
+  }
+
+  void _initShareReceiver() {
+    if (kIsWeb || !Platform.isAndroid) return;
+    _shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedData' && call.arguments is Map) {
+        _handleSharedPayload(Map<dynamic, dynamic>.from(call.arguments as Map));
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        final initial = await _shareChannel
+            .invokeMethod<dynamic>('getInitialSharedData');
+        if (mounted && initial is Map) {
+          _handleSharedPayload(Map<dynamic, dynamic>.from(initial));
+        }
+      } catch (_) {}
+    });
   }
 
   Future<void> _bootstrap() async {
@@ -1082,8 +1107,109 @@ class _HomeScreenState extends State<HomeScreen> {
     return normalized;
   }
 
+  bool _isInstagramUrl(String rawUrl) {
+    return RegExp(
+      r'(?:^|\/\/|\.)(?:instagram\.com|instagr\.am)(?:\/|$)',
+      caseSensitive: false,
+    ).hasMatch(rawUrl.trim());
+  }
+
+  String _cleanCanonicalInstagramUrl(String rawUrl) {
+    var clean = rawUrl.trim();
+    clean = clean.replaceFirst(
+      RegExp(r'^https?:\/\/(?:m\.)?instagr\.am', caseSensitive: false),
+      'https://www.instagram.com',
+    );
+    clean = clean.replaceFirst(
+      RegExp(r'^https?:\/\/(?:m\.)?instagram\.com', caseSensitive: false),
+      'https://www.instagram.com',
+    );
+    clean = clean.replaceFirst(
+      RegExp(r'^http:\/\/www\.instagram\.com', caseSensitive: false),
+      'https://www.instagram.com',
+    );
+
+    final match = RegExp(
+      r'^https:\/\/www\.instagram\.com\/(?:(?!share\/)[^\/?#]+\/)?(reels?|p|tv)\/([a-zA-Z0-9_-]+)',
+      caseSensitive: false,
+    ).firstMatch(clean);
+    if (match != null) {
+      var kind = match.group(1)!.toLowerCase();
+      if (kind == 'reels') kind = 'reel';
+      return 'https://www.instagram.com/$kind/${match.group(2)!}/';
+    }
+    return '';
+  }
+
+  Future<String> _resolveInstagramShareUrl(String rawUrl) async {
+    final normalized = _normalizeExternalUrl(rawUrl);
+    final alreadyCanonical = _cleanCanonicalInstagramUrl(normalized);
+    if (alreadyCanonical.isNotEmpty) return alreadyCanonical;
+
+    final isShortLink = RegExp(
+      r'^https?:\/\/(?:www\.|m\.)?(?:instagram\.com\/share\/|instagr\.am\/)',
+      caseSensitive: false,
+    ).hasMatch(normalized);
+    if (!isShortLink) return normalized;
+
+    final client = http.Client();
+    try {
+      var current = normalized;
+      for (var hop = 0; hop < 5; hop++) {
+        final currentUri = Uri.parse(current);
+        final req = http.Request('GET', currentUri)
+          ..followRedirects = false
+          ..headers['User-Agent'] =
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+        final streamed =
+            await client.send(req).timeout(const Duration(seconds: 8));
+        await streamed.stream.drain<void>();
+
+        final location = streamed.headers['location'];
+        if (location == null || location.isEmpty) break;
+
+        final nextUrl = currentUri.resolve(location).toString();
+        final canonical = _cleanCanonicalInstagramUrl(nextUrl);
+        if (canonical.isNotEmpty) return canonical;
+
+        if (!_isInstagramUrl(nextUrl)) break;
+        current = nextUrl;
+      }
+    } catch (_) {
+      // Si falla la resolución en el móvil, el servidor (api.php) también lo resuelve
+    } finally {
+      client.close();
+    }
+    return normalized;
+  }
+
+  bool _isSupportedVideoLink(String rawUrl) {
+    final lower = rawUrl.toLowerCase();
+    return lower.contains('youtube.com') ||
+        lower.contains('youtu.be') ||
+        lower.contains('facebook.com') ||
+        lower.contains('fb.watch') ||
+        _isTikTokUrl(rawUrl) ||
+        _isInstagramUrl(rawUrl);
+  }
+
+  String? _extractFirstVideoLink(String text) {
+    final matches = RegExp(r'https?:\/\/[^\s]+', caseSensitive: false)
+        .allMatches(text);
+    for (final m in matches) {
+      final candidate = m.group(0)!.replaceAll(RegExp(r'[.,;!?)\]]+$'), '');
+      if (_isSupportedVideoLink(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   Future<String> _normalizeVideoUrl(String rawUrl) async {
     final trimmed = rawUrl.trim();
+    if (_isInstagramUrl(trimmed)) {
+      return await _resolveInstagramShareUrl(trimmed);
+    }
     if (_isTikTokUrl(trimmed)) {
       return await _resolveTikTokShareUrl(trimmed);
     }
@@ -1203,6 +1329,522 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     } catch (_) {}
     return originalFile;
+  }
+
+  Future<void> _uploadLocalFiles({
+    required List<File> files,
+    required bool isImage,
+    required String section,
+    String? targetFolder,
+  }) async {
+    if (files.isEmpty) return;
+    if (_isUploading) {
+      _showSnack('Espera a que termine la subida actual.');
+      return;
+    }
+
+    setState(() {
+      _isUploading = true;
+      _uploadStatusText = files.length > 1
+          ? 'Preparando ${files.length} archivos...'
+          : (isImage ? 'Subiendo imagen...' : 'Preparando video...');
+    });
+
+    int uploadedCount = 0;
+    int skippedTooLarge = 0;
+    int failedCount = 0;
+
+    try {
+      for (int i = 0; i < files.length; i++) {
+        File file = files[i];
+        if (!await file.exists()) {
+          failedCount++;
+          continue;
+        }
+
+        final ts = DateTime.now().millisecondsSinceEpoch + i;
+        final origName = file.path.split(RegExp(r'[\/\\]')).last;
+        String fileName = section == 'aviso'
+            ? 'aviso_$ts.jpg'
+            : (origName.isNotEmpty
+                ? origName
+                : '${isImage ? "img" : "vid"}_$ts.${isImage ? "jpg" : "mp4"}');
+
+        if (!isImage) {
+          final prepared = await _prepareVideoForWeb(file);
+          if (prepared.path != file.path) {
+            file = prepared;
+            final base = fileName.contains('.')
+                ? fileName.substring(0, fileName.lastIndexOf('.'))
+                : fileName;
+            fileName = '$base.mp4';
+          }
+        }
+
+        final fileSize = await file.length();
+        final maxSize = isImage ? 10000000 : 200000000;
+        if (fileSize > maxSize) {
+          skippedTooLarge++;
+          continue;
+        }
+
+        if (mounted) {
+          setState(() {
+            _uploadStatusText = files.length > 1
+                ? 'Subiendo ${isImage ? "imagen" : "video"} ${i + 1} de ${files.length}...'
+                : (isImage
+                    ? 'Subiendo imagen...'
+                    : 'Subiendo video al servidor...');
+          });
+        }
+
+        try {
+          await InemApiClient.uploadMultipart(
+            token: widget.token,
+            file: file,
+            section: section,
+            contentType: isImage ? 'image' : 'video',
+            fileName: fileName,
+            targetFolder: targetFolder,
+          );
+          uploadedCount++;
+        } catch (_) {
+          failedCount++;
+        }
+      }
+
+      if (uploadedCount > 0) {
+        await _fetchContent(silent: true);
+      }
+
+      if (uploadedCount > 0 && failedCount == 0 && skippedTooLarge == 0) {
+        _showSnack(
+          uploadedCount == 1
+              ? '${isImage ? "Imagen" : "Video"} publicado exitosamente.'
+              : '$uploadedCount imágenes publicadas exitosamente.',
+        );
+      } else if (uploadedCount > 0) {
+        final extras = <String>[];
+        if (skippedTooLarge > 0) extras.add('$skippedTooLarge superaron el tamaño máx.');
+        if (failedCount > 0) extras.add('$failedCount fallaron');
+        _showSnack(
+          'Se publicaron $uploadedCount de ${files.length} (${extras.join(", ")}).',
+          isError: true,
+        );
+      } else if (skippedTooLarge > 0) {
+        _showSnack(
+          '${isImage ? "Imagen" : "Video"} demasiado grande. Máximo ${isImage ? "10 MB" : "200 MB"}.',
+          isError: true,
+        );
+      } else {
+        _showSnack('No se pudo subir el archivo. Intenta de nuevo.',
+            isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isUploading = false;
+          _uploadStatusText = '';
+        });
+      }
+    }
+  }
+
+  Future<void> _pickAndUploadMultipleImages({
+    required String section,
+    String? targetFolder,
+  }) async {
+    if (_isUploading) {
+      _showSnack('Espera a que termine la subida actual.');
+      return;
+    }
+    try {
+      final pickedFiles = await _picker.pickMultiImage();
+      if (pickedFiles.isEmpty) return;
+      final files = pickedFiles.map((x) => File(x.path)).toList();
+      await _uploadLocalFiles(
+        files: files,
+        isImage: true,
+        section: section,
+        targetFolder: targetFolder,
+      );
+    } catch (_) {
+      _showSnack('No se pudieron seleccionar las imágenes.', isError: true);
+    }
+  }
+
+  void _handleSharedPayload(Map<dynamic, dynamic> data) {
+    if (!mounted) return;
+    final type = data['type']?.toString() ?? '';
+    if (type == 'images') {
+      final rawPaths = (data['paths'] as List?) ?? const [];
+      final files = rawPaths
+          .map((p) => File(p.toString()))
+          .where((f) => f.existsSync())
+          .toList();
+      if (files.isEmpty) return;
+      _showSharedMediaDestinationSheet(files: files, isImage: true);
+    } else if (type == 'video') {
+      final rawPaths = (data['paths'] as List?) ?? const [];
+      final files = rawPaths
+          .map((p) => File(p.toString()))
+          .where((f) => f.existsSync())
+          .toList();
+      if (files.isEmpty) return;
+      _showSharedMediaDestinationSheet(files: files, isImage: false);
+    } else if (type == 'text') {
+      final text = data['text']?.toString().trim() ?? '';
+      if (text.isEmpty) return;
+      _showSharedTextDestinationSheet(text);
+    }
+  }
+
+  void _showSharedMediaDestinationSheet({
+    required List<File> files,
+    required bool isImage,
+  }) {
+    final count = files.length;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                isImage
+                    ? (count == 1
+                        ? '1 imagen recibida'
+                        : '$count imágenes recibidas')
+                    : 'Video recibido',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: kTextDark,
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Elige en qué sección de la página web deseas publicar:',
+                style: TextStyle(fontSize: 13, color: kTextMuted),
+              ),
+              if (isImage) ...[
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 76,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: files.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 8),
+                    itemBuilder: (_, idx) => ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Image.file(
+                        files[idx],
+                        width: 76,
+                        height: 76,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              if (isImage) ...[
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.indigo.withValues(alpha: 0.14),
+                    child: Icon(Icons.photo_library_rounded,
+                        color: Colors.indigo.shade700),
+                  ),
+                  title: const Text('Publicar en Galería',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 3);
+                    _uploadLocalFiles(
+                      files: files,
+                      isImage: true,
+                      section: 'gallery',
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.orange.withValues(alpha: 0.16),
+                    child: Icon(Icons.campaign_rounded,
+                        color: Colors.orange.shade800),
+                  ),
+                  title: const Text('Publicar en Avisos',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 1);
+                    _uploadLocalFiles(
+                      files: files,
+                      isImage: true,
+                      section: 'aviso',
+                      targetFolder: 'aviso',
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: kInemGreen.withValues(alpha: 0.14),
+                    child: const Icon(Icons.view_carousel_rounded,
+                        color: kInemGreen),
+                  ),
+                  title: const Text('Publicar en Portada Principal',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 0);
+                    _uploadLocalFiles(
+                      files: files,
+                      isImage: true,
+                      section: 'hero',
+                    );
+                  },
+                ),
+              ] else ...[
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.red.withValues(alpha: 0.14),
+                    child: Icon(Icons.video_library_rounded,
+                        color: Colors.red.shade700),
+                  ),
+                  title: const Text('Publicar en Videos',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 4);
+                    _uploadLocalFiles(
+                      files: files,
+                      isImage: false,
+                      section: 'videos',
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: kInemGreen.withValues(alpha: 0.14),
+                    child: const Icon(Icons.view_carousel_rounded,
+                        color: kInemGreen),
+                  ),
+                  title: const Text('Publicar en Portada Principal',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 0);
+                    _uploadLocalFiles(
+                      files: files,
+                      isImage: false,
+                      section: 'hero',
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _publishSharedVideoLink(String rawUrl, String section) async {
+    setState(() {
+      _isUploading = true;
+      _uploadStatusText = 'Procesando enlace de video...';
+    });
+    try {
+      final normalized = await _normalizeVideoUrl(rawUrl);
+      await _addContent(
+        section,
+        'video',
+        normalized,
+        successMessage: section == 'hero'
+            ? 'Video agregado a la portada principal.'
+            : 'Video agregado correctamente.',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isUploading = false;
+          _uploadStatusText = '';
+        });
+      }
+    }
+  }
+
+  void _showSharedTextDestinationSheet(String sharedText) {
+    final detectedVideoUrl = _extractFirstVideoLink(sharedText);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                detectedVideoUrl != null
+                    ? 'Enlace de video recibido'
+                    : 'Texto recibido',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: kTextDark,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: kSurfaceBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.grey.shade300),
+                ),
+                child: Text(
+                  sharedText,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, color: kTextDark),
+                ),
+              ),
+              const SizedBox(height: 16),
+              if (detectedVideoUrl != null) ...[
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: kInemGreen.withValues(alpha: 0.14),
+                    child: const Icon(Icons.view_carousel_rounded,
+                        color: kInemGreen),
+                  ),
+                  title: const Text('Publicar video en Portada Principal',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 0);
+                    _publishSharedVideoLink(detectedVideoUrl, 'hero');
+                  },
+                ),
+                const SizedBox(height: 10),
+                ListTile(
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  tileColor: kSurfaceBg,
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.red.withValues(alpha: 0.14),
+                    child: Icon(Icons.video_library_rounded,
+                        color: Colors.red.shade700),
+                  ),
+                  title: const Text('Publicar video en sección Videos',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() => _selectedTab = 4);
+                    _publishSharedVideoLink(detectedVideoUrl, 'videos');
+                  },
+                ),
+                const SizedBox(height: 10),
+              ],
+              ListTile(
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                tileColor: kSurfaceBg,
+                leading: CircleAvatar(
+                  backgroundColor: Colors.teal.withValues(alpha: 0.14),
+                  child: Icon(Icons.post_add_rounded,
+                      color: Colors.teal.shade700),
+                ),
+                title: const Text('Publicar como Texto (Comunicados)',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('Te deja editar el texto antes de guardar',
+                    style: TextStyle(fontSize: 12)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  setState(() => _selectedTab = 2);
+                  _showTextDialog(section: 'social', initialValue: sharedText);
+                },
+              ),
+              const SizedBox(height: 10),
+              ListTile(
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                tileColor: kSurfaceBg,
+                leading: CircleAvatar(
+                  backgroundColor: const Color(0xFF3A4046).withValues(alpha: 0.14),
+                  child: const Icon(Icons.title_rounded,
+                      color: Color(0xFF3A4046)),
+                ),
+                title: const Text('Publicar como Texto de Banner',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  setState(() => _selectedTab = 2);
+                  _showTextDialog(section: 'banner', initialValue: sharedText);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _pickAndUpload({
@@ -1339,7 +1981,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 4),
               Text(
                 isImage
-                    ? 'Cualquier formato de imagen (JPG, PNG, WEBP, HEIC) · Máx 10 MB'
+                    ? 'Puedes elegir 1 o varias imágenes a la vez (JPG, PNG, WEBP, HEIC) · Máx 10 MB c/u'
                     : 'Cualquier formato de video (se optimiza automáticamente a MP4) · Máx 200 MB',
                 style: const TextStyle(fontSize: 12.5, color: kTextMuted),
               ),
@@ -1357,16 +1999,27 @@ class _HomeScreenState extends State<HomeScreen> {
                     color: kInemGreen,
                   ),
                 ),
-                title: const Text('Elegir desde Galería',
-                    style: TextStyle(fontWeight: FontWeight.w600)),
+                title: Text(
+                  isImage
+                      ? 'Elegir desde Galería (1 o varias fotos)'
+                      : 'Elegir desde Galería',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _pickAndUpload(
-                    isImage: isImage,
-                    source: ImageSource.gallery,
-                    section: section,
-                    targetFolder: targetFolder,
-                  );
+                  if (isImage) {
+                    _pickAndUploadMultipleImages(
+                      section: section,
+                      targetFolder: targetFolder,
+                    );
+                  } else {
+                    _pickAndUpload(
+                      isImage: false,
+                      source: ImageSource.gallery,
+                      section: section,
+                      targetFolder: targetFolder,
+                    );
+                  }
                 },
               ),
               if (hasCamera) ...[
@@ -1413,8 +2066,8 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(isHero
-            ? 'Video de YouTube, Facebook o TikTok'
-            : 'Agregar Video (YT / FB / TikTok)'),
+            ? 'Enlace de Video o Publicación'
+            : 'Agregar Enlace (YT / FB / TT / IG)'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1422,13 +2075,13 @@ class _HomeScreenState extends State<HomeScreen> {
               controller: controller,
               keyboardType: TextInputType.url,
               decoration: const InputDecoration(
-                labelText: 'Enlace del video',
-                hintText: 'YouTube, Facebook o https://vt.tiktok.com/...',
+                labelText: 'Enlace del video o publicación',
+                hintText: 'YouTube, Facebook, TikTok o Instagram',
               ),
             ),
             const SizedBox(height: 10),
             const Text(
-              'Acepta YouTube (normal y Shorts), videos/Reels públicos de Facebook y enlaces de TikTok (incluidos vt.tiktok.com).',
+              'Acepta YouTube (normal y Shorts), Facebook (videos/Reels), TikTok (vt.tiktok.com) e Instagram (Reels y publicaciones públicas).',
               style: TextStyle(fontSize: 12, color: kTextMuted),
             ),
           ],
@@ -1550,7 +2203,7 @@ class _HomeScreenState extends State<HomeScreen> {
           controller: controller,
           keyboardType: TextInputType.url,
           decoration: const InputDecoration(
-            labelText: 'URL de YouTube, Facebook o TikTok',
+            labelText: 'URL de YouTube, Facebook, TikTok o Instagram',
           ),
         ),
         actions: [
@@ -2053,7 +2706,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _sectionHeader(
           title: 'Portada Principal',
           subtitle:
-              'Cambia el banner superior de la web por un video de YouTube, Facebook o TikTok, un video local o imágenes.',
+              'Cambia el banner superior de la web por un enlace (YouTube, Facebook, TikTok, Instagram), un video local o imágenes.',
         ),
         const SizedBox(height: 12),
         Row(
@@ -2180,7 +2833,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final isFacebook =
         value.contains('facebook.com') || value.contains('fb.watch');
     final isTikTok = _isTikTokUrl(value);
-    final isExternalLink = isYouTube || isFacebook || isTikTok;
+    final isInstagram = _isInstagramUrl(value);
+    final isExternalLink = isYouTube || isFacebook || isTikTok || isInstagram;
     final fullUrl = value.startsWith('http')
         ? value
         : 'https://www.inemsoledad.com.co/$value';
@@ -2195,22 +2849,26 @@ class _HomeScreenState extends State<HomeScreen> {
             Row(
               children: [
                 _badgeChip(
-                  isTikTok
-                      ? 'TikTok'
-                      : isFacebook
-                          ? 'Facebook'
-                          : isYouTube
-                              ? 'YouTube'
-                              : isVideo
-                                  ? 'Video Local'
-                                  : 'Imagen Portada',
-                  isTikTok
-                      ? const Color(0xFFEE1D52)
-                      : isFacebook
-                          ? const Color(0xFF1877F2)
-                          : isYouTube
-                              ? Colors.red.shade700
-                              : kInemGreen,
+                  isInstagram
+                      ? 'Instagram'
+                      : isTikTok
+                          ? 'TikTok'
+                          : isFacebook
+                              ? 'Facebook'
+                              : isYouTube
+                                  ? 'YouTube'
+                                  : isVideo
+                                      ? 'Video Local'
+                                      : 'Imagen Portada',
+                  isInstagram
+                      ? const Color(0xFFE1306C)
+                      : isTikTok
+                          ? const Color(0xFFEE1D52)
+                          : isFacebook
+                              ? const Color(0xFF1877F2)
+                              : isYouTube
+                                  ? Colors.red.shade700
+                                  : kInemGreen,
                 ),
                 const Spacer(),
                 if (isExternalLink)
@@ -2256,26 +2914,32 @@ class _HomeScreenState extends State<HomeScreen> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: isTikTok
-                        ? const Color(0xFFEE1D52).withValues(alpha: 0.08)
-                        : isFacebook
-                            ? const Color(0xFF1877F2).withValues(alpha: 0.08)
-                            : Colors.red.withValues(alpha: 0.08),
+                    color: isInstagram
+                        ? const Color(0xFFE1306C).withValues(alpha: 0.08)
+                        : isTikTok
+                            ? const Color(0xFFEE1D52).withValues(alpha: 0.08)
+                            : isFacebook
+                                ? const Color(0xFF1877F2).withValues(alpha: 0.08)
+                                : Colors.red.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
                     children: [
                       Icon(
-                        isTikTok
-                            ? Icons.music_note_rounded
-                            : isFacebook
-                                ? Icons.facebook_rounded
-                                : Icons.play_circle_fill_rounded,
-                        color: isTikTok
-                            ? const Color(0xFFEE1D52)
-                            : isFacebook
-                                ? const Color(0xFF1877F2)
-                                : Colors.red.shade700,
+                        isInstagram
+                            ? Icons.camera_alt_rounded
+                            : isTikTok
+                                ? Icons.music_note_rounded
+                                : isFacebook
+                                    ? Icons.facebook_rounded
+                                    : Icons.play_circle_fill_rounded,
+                        color: isInstagram
+                            ? const Color(0xFFE1306C)
+                            : isTikTok
+                                ? const Color(0xFFEE1D52)
+                                : isFacebook
+                                    ? const Color(0xFF1877F2)
+                                    : Colors.red.shade700,
                         size: 28,
                       ),
                       const SizedBox(width: 12),
@@ -2287,11 +2951,13 @@ class _HomeScreenState extends State<HomeScreen> {
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w500,
-                            color: isTikTok
-                                ? const Color(0xFFBE123C)
-                                : isFacebook
-                                    ? const Color(0xFF1877F2)
-                                    : Colors.red.shade800,
+                            color: isInstagram
+                                ? const Color(0xFFC13584)
+                                : isTikTok
+                                    ? const Color(0xFFBE123C)
+                                    : isFacebook
+                                        ? const Color(0xFF1877F2)
+                                        : Colors.red.shade800,
                           ),
                         ),
                       ),
@@ -2734,7 +3400,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _sectionHeader(
           title: 'Videos Institucionales',
           subtitle:
-              'Agrega enlaces de YouTube, Facebook o TikTok, o sube videos desde tu celular.',
+              'Agrega enlaces de YouTube, Facebook, TikTok o Instagram, o sube videos desde tu celular.',
         ),
         const SizedBox(height: 12),
         Row(
@@ -2747,7 +3413,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFFC62828)),
                 icon: const Icon(Icons.link_rounded, size: 18),
-                label: const Text('YT / FB / TikTok',
+                label: const Text('Enlace Video',
                     overflow: TextOverflow.ellipsis),
               ),
             ),
@@ -2773,7 +3439,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: Icons.video_library_outlined,
             title: 'No hay videos publicados',
             subtitle:
-                'Publica enlaces de YouTube, Facebook o TikTok, o sube un video desde tu galería.',
+                'Publica enlaces de YouTube, Facebook, TikTok o Instagram, o sube un video desde tu galería.',
           )
         else
           ...videos.map((item) {
@@ -2783,6 +3449,7 @@ class _HomeScreenState extends State<HomeScreen> {
             final isFacebook =
                 value.contains('facebook.com') || value.contains('fb.watch');
             final isTikTok = _isTikTokUrl(value);
+            final isInstagram = _isInstagramUrl(value);
 
             return Card(
               margin: const EdgeInsets.only(bottom: 12),
@@ -2794,20 +3461,24 @@ class _HomeScreenState extends State<HomeScreen> {
                     Row(
                       children: [
                         _badgeChip(
-                          isTikTok
-                              ? 'TikTok'
-                              : isFacebook
-                                  ? 'Facebook'
-                                  : isExternal
-                                      ? 'YouTube / Enlace'
-                                      : 'Video Local',
-                          isTikTok
-                              ? const Color(0xFFEE1D52)
-                              : isFacebook
-                                  ? const Color(0xFF1877F2)
-                                  : isExternal
-                                      ? Colors.red.shade700
-                                      : kInemGreen,
+                          isInstagram
+                              ? 'Instagram'
+                              : isTikTok
+                                  ? 'TikTok'
+                                  : isFacebook
+                                      ? 'Facebook'
+                                      : isExternal
+                                          ? 'YouTube / Enlace'
+                                          : 'Video Local',
+                          isInstagram
+                              ? const Color(0xFFE1306C)
+                              : isTikTok
+                                  ? const Color(0xFFEE1D52)
+                                  : isFacebook
+                                      ? const Color(0xFF1877F2)
+                                      : isExternal
+                                          ? Colors.red.shade700
+                                          : kInemGreen,
                         ),
                         const Spacer(),
                         if (isExternal)
@@ -2839,20 +3510,24 @@ class _HomeScreenState extends State<HomeScreen> {
                         child: Row(
                           children: [
                             Icon(
-                              isTikTok
-                                  ? Icons.music_note_rounded
-                                  : isFacebook
-                                      ? Icons.facebook_rounded
-                                      : isExternal
-                                          ? Icons.play_circle_fill_rounded
-                                          : Icons.movie_rounded,
-                              color: isTikTok
-                                  ? const Color(0xFFEE1D52)
-                                  : isFacebook
-                                      ? const Color(0xFF1877F2)
-                                      : isExternal
-                                          ? Colors.red.shade700
-                                          : kInemGold,
+                              isInstagram
+                                  ? Icons.camera_alt_rounded
+                                  : isTikTok
+                                      ? Icons.music_note_rounded
+                                      : isFacebook
+                                          ? Icons.facebook_rounded
+                                          : isExternal
+                                              ? Icons.play_circle_fill_rounded
+                                              : Icons.movie_rounded,
+                              color: isInstagram
+                                  ? const Color(0xFFE1306C)
+                                  : isTikTok
+                                      ? const Color(0xFFEE1D52)
+                                      : isFacebook
+                                          ? const Color(0xFF1877F2)
+                                          : isExternal
+                                              ? Colors.red.shade700
+                                              : kInemGold,
                               size: 28,
                             ),
                             const SizedBox(width: 12),
